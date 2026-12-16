@@ -297,9 +297,37 @@ module.exports.activate = function (coda) {
     const c = creds || auth;
     return str(c.KUGOU_API_GUID || device.KUGOU_API_GUID);
   }
+  const VIP_TYPE_CACHE_KEY = 'vipTypeCache';
+  function rememberVipType(vipType, ttlMs) {
+    const uid = currentUserId();
+    if (!uid || !(int(vipType) > 0)) return;
+    try {
+      const now = Date.now();
+      coda.storage.set(VIP_TYPE_CACHE_KEY, {
+        uid: str(uid), vipType: int(vipType), at: now,
+        expiresAt: now + (ttlMs || 12 * 60 * 60 * 1000),
+      });
+    } catch (_) {}
+  }
+  function cachedVipType(uid) {
+    if (!uid) return 0;
+    try {
+      const c = coda.storage.get(VIP_TYPE_CACHE_KEY);
+      if (isObj(c) && str(c.uid) === str(uid) && int(c.vipType) > 0 && int(c.expiresAt || 0) > Date.now()) {
+        return int(c.vipType);
+      }
+    } catch (_) {}
+    return 0;
+  }
   function currentVipType(creds) {
     const c = creds || auth;
-    return int(c.vipType || c.vip_type || 0);
+    const direct = int(c.vipType || c.vip_type || 0);
+    if (direct > 0) return direct;
+    const uid = currentUserId(c);
+    if (uid && uid === currentUserId() && str(c.token || '') === currentToken()) {
+      return cachedVipType(uid);
+    }
+    return 0;
   }
   function cookieHeader(creds) {
     const c = creds || auth;
@@ -2230,6 +2258,10 @@ module.exports.activate = function (coda) {
     return '';
   }
 
+  function isIOSPlayableContainer(kind) {
+    return kind === 'mp3' || kind === 'm4a' || kind === 'flac' || kind === 'aac' || kind === 'wav';
+  }
+
   function audioHexHead(bytes, count) {
     if (!bytes || !bytes.length) return '';
     const out = [];
@@ -2256,6 +2288,9 @@ module.exports.activate = function (coda) {
       const fn = coda.log.warn || coda.log.info;
       if (fn) fn.call(coda.log, 'kugou-lite audio: ' + message);
     } catch (_) {}
+  }
+  function resolvedRefusalAlreadyLogged(err) {
+    return !!(err && err.code === 'no-stream');
   }
   function logBadAudioOnce(key, message) {
     if (audioBadLogged.has(key)) return;
@@ -2293,7 +2328,7 @@ module.exports.activate = function (coda) {
       const kind = audioContainerKind(bytes);
       let type = '';
       try { type = resp.headers && resp.headers.get ? str(resp.headers.get('content-type')).toLowerCase() : ''; } catch (_) {}
-      return { ok: !!kind, status: status, kind: kind || 'not-audio', contentType: type, bytes: bytes };
+      return { ok: isIOSPlayableContainer(kind), status: status, kind: kind || 'not-audio', contentType: type, bytes: bytes };
     })();
     audioProbeCache.set(key, job);
     if (audioProbeCache.size > 120) {
@@ -2307,7 +2342,8 @@ module.exports.activate = function (coda) {
     const probe = await inspectAudioURL(url);
     if (probe.ok) return { ok: true, probe: probe };
     if (probe.unknown) return { ok: true, probe: probe, uncertain: true };
-    logBadAudioOnce('bad:' + String(url), (context || '取链') + '返回非音频内容 ' + audioURLSummary(url)
+    const label = probe.kind === 'ogg' ? '返回 OGG（iOS 播放器不支持）' : '返回非音频内容';
+    logBadAudioOnce('bad:' + String(url), (context || '取链') + label + ' ' + audioURLSummary(url)
       + ' HTTP=' + probe.status + ' type=' + (probe.contentType || '?') + ' kind=' + probe.kind
       + ' head=' + (audioHexHead(probe.bytes, 12) || '-'));
     return { ok: false, probe: probe };
@@ -2380,7 +2416,7 @@ module.exports.activate = function (coda) {
       version: '11430',
       open_time: ticket.openTime,
       ptype: '0',
-      need_ogg: '1',
+      need_ogg: '0',
       page_id: '967177915',
       auth: ticket.auth,
       mtype: '0',
@@ -3530,6 +3566,8 @@ module.exports.activate = function (coda) {
       state.nextAttemptAt = 0;
       state.lastErrorCode = 0;
       saveVipClaim(state);
+      rememberVipType(1, 24 * 60 * 60 * 1000);
+      try { conceptAuthTicketCache.clear(); } catch (_) {}
       logVip('info', '今日 VIP 已领取（' + day + '，服务端记录已确认）');
       return 'already-claimed';
     }
@@ -3570,6 +3608,8 @@ module.exports.activate = function (coda) {
       state.nextAttemptAt = 0;
       state.lastErrorCode = 0;
       saveVipClaim(state);
+      rememberVipType(1, 24 * 60 * 60 * 1000);
+      try { conceptAuthTicketCache.clear(); } catch (_) {}
       logVip('info', '今日 VIP 已领取（131001，今日已领过）');
       return 'already-claimed';
     }
@@ -3579,6 +3619,8 @@ module.exports.activate = function (coda) {
       state.nextAttemptAt = 0;
       state.lastErrorCode = 0;
       saveVipClaim(state);
+      rememberVipType(1, 24 * 60 * 60 * 1000);
+      try { conceptAuthTicketCache.clear(); } catch (_) {}
       logVip('info', '今日 VIP 自动领取成功（' + day + '）');
       notifyVipOnce(state, 'claimed', '今日酷狗概念版 VIP 已自动领取');
       return 'claimed';
@@ -3862,7 +3904,11 @@ module.exports.activate = function (coda) {
             baseURL: 'https://kugouvip.kugou.com', method: 'GET', params: params,
             headers: { 'User-Agent': ANDROID_UA, mid: mid, dfid: dfid },
           });
-          return parseMembership(resp.json);
+          const membership = parseMembership(resp.json);
+          if (membership && membership.isMember) rememberVipType(1, 60 * 60 * 1000);
+          logVip('info', '会员查询：' + str(membership && membership.name)
+            + ' status=' + int(resp.json.status) + ' vipType=' + int(resp.json.data && resp.json.data.vip_type));
+          return membership;
         },
       },
 
@@ -3898,10 +3944,45 @@ module.exports.activate = function (coda) {
       'playback.audio@1': {
         qualities: ['standard', 'exhigh', 'lossless', 'hires', 'sky', 'jymaster'],
         async getAudioSource(song, quality) {
-          const resolved = await resolvePlayback(song, quality);
-          if (resolved.result && resolved.result.url) return resolved.result;
-          if (resolved.refusal) throw fail(resolved.refusal.code || 'no-stream', resolved.refusal.message || '没有返回播放地址');
-          throw fail('no-stream', '没有返回播放地址');
+          const sf = songFields(song);
+          logAudio('request "' + str(sf.title).slice(0, 24) + '" hash=' + str(sf.hash).slice(0, 8)
+            + ' quality=' + str(quality) + ' signed=' + (isSignedIn() ? 1 : 0)
+            + ' vip=' + currentVipType());
+          // Claim today's Concept VIP before resolving the URL so a first VIP
+          // song can start without waiting for a playback-start event.
+          let claimResult = '';
+          try { claimResult = await runVipClaim('request'); } catch (_) {}
+          if (claimResult && claimResult !== 'claimed' && claimResult !== 'already-claimed'
+              && claimResult !== 'pending-confirmation' && claimResult !== 'need-login') {
+            // A request-time probe may be rejected before any listening event;
+            // let the normal post-start trigger retry instead of staying in cooldown.
+            try {
+              const st = loadVipClaim();
+              if (isObj(st) && [20017, 20018, 20028, 143003, 304003, 20006].indexOf(int(st.lastErrorCode)) < 0) {
+                st.nextAttemptAt = 0;
+                saveVipClaim(st);
+              }
+            } catch (_) {}
+          }
+          try {
+            const resolved = await resolvePlayback(song, quality);
+            if (resolved.result && resolved.result.url) {
+              logAudio('resolved "' + str(sf.title).slice(0, 24) + '" quality=' + str(resolved.result.quality)
+                + ' ' + audioURLSummary(resolved.result.url) + ' vip=' + currentVipType());
+              return resolved.result;
+            }
+            const refusal = resolved.refusal || {};
+            logAudio('failed "' + str(sf.title).slice(0, 24) + '" code=' + str(refusal.code || 'no-stream')
+              + ' msg=' + str(refusal.message || '没有返回播放地址') + ' vip=' + currentVipType()
+              + ' claim=' + str(claimResult));
+            if (resolved.refusal) throw fail(resolved.refusal.code || 'no-stream', resolved.refusal.message || '没有返回播放地址');
+            throw fail('no-stream', '没有返回播放地址');
+          } catch (err) {
+            if (!resolvedRefusalAlreadyLogged(err)) {
+              logAudio('error "' + str(sf.title).slice(0, 24) + '" ' + str((err && err.message) || err));
+            }
+            throw err;
+          }
         },
         async qualityOptions(song) {
           const f = songFields(song);

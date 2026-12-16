@@ -5,11 +5,11 @@
     "zh-Hans": "酷狗概念版",
     "en": "KuGou Concept"
   },
-  "version": "1.0.2",
+  "version": "1.0.3",
   "author": "tjcfyf",
   "description": {
-    "zh-Hans": "酷狗概念版独立插件：使用酷狗概念版 App 身份（appid 3116）扫码或短信登录概念版账号，拥有独立于酷狗音乐插件的登录状态。支持搜索、播放、歌单、歌词、评论、首页、排行榜、云盘与听歌记录；听歌后会自动领取酷狗概念版当日免费 VIP。1.0.2 修复播放取链：使用概念版授权取链并校验返回音频，取不到可播放音源时自动回退。",
-    "en": "Standalone KuGou Concept plugin for Koda with the Concept app identity (appid 3116), independent account state, search, playback, playlists, lyrics, comments, Home, charts, cloud drive, listening history, and automatic daily VIP claim after playback starts. 1.0.2 fixes playback URL resolution with Concept authorization, validates returned audio, and falls back when a URL is not playable."
+    "zh-Hans": "酷狗概念版独立插件：使用酷狗概念版 App 身份（appid 3116）扫码或短信登录概念版账号，拥有独立于酷狗音乐插件的登录状态。支持搜索、播放、歌单、歌词、评论、首页、排行榜、云盘与听歌记录；听歌后会自动领取酷狗概念版当日免费 VIP。1.0.2 修复播放取链：使用概念版授权取链并校验返回音频，取不到可播放音源时自动回退。 1.0.3 修复播放与领取 VIP：拦截 iOS 不支持的概念版 OGG 音源并优先请求 MP3 等可播放格式；请求播放时先尝试领取当日 VIP，领取成功后同步 VIP 状态供取链使用；新增取链与 VIP 诊断日志，便于在主应用运行日志里查看失败原因。",
+    "en": "Standalone KuGou Concept plugin for Koda with the Concept app identity (appid 3116), independent account state, search, playback, playlists, lyrics, comments, Home, charts, cloud drive, listening history, and daily VIP claim. 1.0.3 fixes playback and VIP claiming: OGG streams unsupported by iOS are rejected and playable formats such as MP3 are requested first; playback tries claiming the daily VIP before resolving the stream and remembers the VIP status; detailed stream and VIP diagnostics are written to the host run log."
   },
   "main": "index.js",
   "host": ">=0.1.0",
