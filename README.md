@@ -1,0 +1,45 @@
+# Coda 酷狗概念版独立插件源
+
+为 iOS 15 版 Coda 制作的独立酷狗概念版插件源。和标准「酷狗音乐」插件（来源 id `kugou`）完全分开：本插件来源 id 为 `kugou-lite`，不读取旧酷狗登录数据、不共用设备或账号缓存，可单独安装、单独登录酷狗概念版账号。
+
+## 插件源地址（在 Coda「设置 → 插件 → 插件源 → 添加插件源」填写）
+
+GitHub 直链（主）：
+
+```
+https://raw.githubusercontent.com/tjcfyf/Coda-KugouConcept/main/index.json
+```
+
+jsDelivr 镜像（备用，若 CDN 已缓存）：
+
+```
+https://cdn.jsdelivr.net/gh/tjcfyf/Coda-KugouConcept@main/index.json
+```
+
+## 当前内容
+
+- **酷狗概念版**（`kugou-lite`，版本 1.0.0）
+  - 使用酷狗概念版 App 身份（`appid=3116`、`clientver=11440`、概念版 RSA/AES 与接口签名）发请求
+  - 扫码登录：二维码落在 `https://h5.kugou.com/apps/loginQRCode/html/index.html?appid=3116&qrcode=...`，用**酷狗概念版 App** 扫码确认
+  - 手机短信登录：概念版 `/v7/send_mobile_code` 与 `/v7/login_by_verifycode` 流程
+  - 独立登录态：secret 槽位 `session` / `device` 归属本插件，不与 `kugou` 插件共享；无 `legacy` 承接
+  - 功能：搜索、歌曲/歌手/专辑/歌单、标准至母带播放（取决于概念版会员权限）、歌词、评论、首页推荐、每日推荐、私人漫游、排行榜、歌单广场、新碟与热门歌手、个人歌单库、收藏/喜欢、云盘、播放历史与听歌排行、播放上报
+
+## 开发验证
+
+本仓库插件由 `src/kugou-lite/` 打包生成，`plugins/kugou-lite.codaplugin` 是带 `plugin.json` 与 `index.js` 的 ZIP 包；`index.json` 中的 `sha256` 必须与插件包一致。
+
+协议与实现参考：`GJY1026/coda-plugins` 的酷狗插件（AGPL-3.0）、`MakcRe/KuGouMusicApi` 的概念版（`platform=lite`）登录/接口实现（MIT）。
+
+## 目录结构
+
+```
+.
+├── index.json
+├── plugins/
+│   └── kugou-lite.codaplugin
+└── src/
+    └── kugou-lite/
+        ├── plugin.json
+        └── index.js
+```

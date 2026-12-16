@@ -1,0 +1,16 @@
+{
+  "name": "酷狗概念版插件源",
+  "plugins": [
+    {
+      "id": "kugou-lite",
+      "name": "酷狗概念版",
+      "version": "1.0.0",
+      "description": "酷狗概念版独立插件：按酷狗概念版 App 身份（appid 3116）登录，支持扫码与短信登录，和酷狗音乐插件的账号、设备及登录状态完全独立。支持搜索、播放、歌单管理、歌词、评论、首页推荐、排行榜、发现浏览、云盘与听歌记录。",
+      "author": "tjcfyf",
+      "url": "https://raw.githubusercontent.com/tjcfyf/Coda-KugouConcept/main/plugins/kugou-lite.codaplugin",
+      "sha256": "17f48c8908eebc57e92e52940e3879793686bb7a6ab7610fc30bdb8b7bc2df0a",
+      "channel": "stable",
+      "tag": "正式版"
+    }
+  ]
+}

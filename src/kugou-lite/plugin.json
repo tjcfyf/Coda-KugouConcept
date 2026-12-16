@@ -1,0 +1,71 @@
+{
+  "coda": 1,
+  "id": "kugou-lite",
+  "name": {
+    "zh-Hans": "酷狗概念版",
+    "en": "KuGou Concept"
+  },
+  "version": "1.0.0",
+  "author": "tjcfyf",
+  "description": {
+    "zh-Hans": "酷狗概念版独立插件：使用酷狗概念版 App 身份（appid 3116）扫码或短信登录概念版账号，拥有独立于酷狗音乐插件的登录状态。支持搜索、播放、歌单、歌词、评论、首页、排行榜、云盘与听歌记录。",
+    "en": "Standalone KuGou Concept plugin: signs in with the KuGou Concept app identity (appid 3116) via QR code or SMS, with account state independent from the standard KuGou plugin. Supports search, playback, playlists, lyrics, comments, Home, charts, cloud drive and listening history."
+  },
+  "main": "index.js",
+  "host": ">=0.1.0",
+  "permissions": [
+    "net",
+    "storage",
+    "secrets",
+    "files.pick"
+  ],
+  "hosts": [
+    "*.kugou.com",
+    "*.kgimg.com",
+    "*.kugou.net"
+  ],
+  "secrets": [
+    "session",
+    "device"
+  ],
+  "sources": [
+    {
+      "id": "kugou-lite",
+      "name": {
+        "zh-Hans": "酷狗概念版",
+        "en": "KuGou Concept"
+      },
+      "shortName": {
+        "zh-Hans": "概念版",
+        "en": "Concept"
+      },
+      "mark": {
+        "palette": [
+          "#00C97A",
+          "#5FE3AE",
+          "#009F5C",
+          "#A6F2D2"
+        ]
+      },
+      "requires": [
+        "search@1",
+        "songs@1",
+        "playback.audio@1",
+        "reports@1",
+        "lyrics@1",
+        "auth@1",
+        "library@1",
+        "catalog@1",
+        "recommendations@1",
+        "explore@1",
+        "mutations@1",
+        "coda.home@1",
+        "coda.charts@1",
+        "coda.browse@1",
+        "coda.comments@1",
+        "coda.cloud@1",
+        "coda.stats@1"
+      ]
+    }
+  ]
+}
