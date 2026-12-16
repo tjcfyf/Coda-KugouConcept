@@ -3072,6 +3072,298 @@ module.exports.activate = function (coda) {
   }
 
   // ---------------------------------------------------------------------------
+  // Daily free VIP auto-claim
+  //
+  // KuGou Concept awards one day of free VIP for listening to a song. The
+  // endpoints below belong to the Concept ("youth") activity and are sent with
+  // this plugin's own Concept credentials (appid 3116, clientver 11440).
+  // Triggered only when the player reports that a song has started (or ended
+  // as a fallback), never just because the app was opened.
+
+  const VIP_CLAIM_STORAGE = 'dailyVipClaim';
+  const VIP_CLAIM_SOURCE_ID = 90139;
+  const VIP_SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
+  const VIP_PENDING_RETRY_MS = 3 * 60 * 1000;
+  let vipClaimInFlight = null;
+  let vipClaimStartTimer = null;
+  let vipClaimPendingTrigger = null;
+
+  function logVip(level, message) {
+    try {
+      const fn = coda.log[level] || coda.log.info;
+      if (fn) fn.call(coda.log, 'kugou-lite vip: ' + message);
+    } catch (_) {}
+  }
+
+  function notifyVip(message) {
+    try { coda.ui.toast(message); } catch (_) {}
+  }
+
+  function shanghaiDay(ms) {
+    return new Date(ms + VIP_SHANGHAI_OFFSET_MS).toISOString().slice(0, 10);
+  }
+
+  function nextShanghaiMidnight(ms) {
+    const dayStart = Math.floor((ms + VIP_SHANGHAI_OFFSET_MS) / 86400000) * 86400000 - VIP_SHANGHAI_OFFSET_MS;
+    return dayStart + 86400000;
+  }
+
+  function vipResponseCode(json) {
+    if (!isObj(json)) return 0;
+    return int(firstDef(json.errcode, json.error_code, json.err_code, json.code, json.errno));
+  }
+
+  function vipResponseMessage(json) {
+    if (!isObj(json)) return '';
+    return str(firstDef(json.error_msg, json.err_msg, json.msg, json.message, json.errmsg));
+  }
+
+  function vipResponseOK(json) {
+    if (!isObj(json)) return false;
+    const code = vipResponseCode(json);
+    if (int(json.status) === 1) return code === 0;
+    return json.status === undefined && code === 0 && json.data !== undefined;
+  }
+
+  // Mirrors AnhePlayer's KugouParser.containsClaimDate: only an explicit date
+  // field paired with status == 1 counts as a confirmed claim for that day.
+  function vipRecordContainsDay(node, day, depth) {
+    const level = depth || 0;
+    if (!node || level > 10) return false;
+    if (Array.isArray(node)) return node.some((item) => vipRecordContainsDay(item, day, level + 1));
+    if (!isObj(node)) return false;
+    let dated = false;
+    let dateMatches = false;
+    let statusKnown = false;
+    let status = 0;
+    for (const key of Object.keys(node)) {
+      const lower = key.toLowerCase();
+      if (lower === 'receive_day' || lower === 'receive_date' || lower === 'claim_date') {
+        const value = str(node[key]);
+        if (value) {
+          dated = true;
+          dateMatches = value.slice(0, 10) === day;
+        }
+      } else if (lower === 'status' || lower === 'receive_status') {
+        if (node[key] !== undefined && node[key] !== null) {
+          statusKnown = true;
+          status = int(node[key]);
+        }
+      }
+    }
+    if (dated && statusKnown && dateMatches && status === 1) return true;
+    return Object.keys(node).some((key) => vipRecordContainsDay(node[key], day, level + 1));
+  }
+
+  function loadVipClaim() {
+    try {
+      const saved = coda.storage.get(VIP_CLAIM_STORAGE);
+      return isObj(saved) ? saved : {};
+    } catch (_) { return {}; }
+  }
+
+  function saveVipClaim(state) {
+    try { coda.storage.set(VIP_CLAIM_STORAGE, state); } catch (_) {}
+  }
+
+  function freshVipState(uid, tokenTag, day) {
+    return {
+      userId: uid, tokenTag: tokenTag, day: day,
+      claimedAt: 0, pendingAt: 0, nextAttemptAt: 0, lastAttemptAt: 0,
+      lastErrorCode: 0, notified: {},
+    };
+  }
+
+  function notifyVipOnce(state, key, message) {
+    if (!isObj(state.notified)) state.notified = {};
+    if (state.notified[key]) return;
+    state.notified[key] = true;
+    saveVipClaim(state);
+    notifyVip(message);
+  }
+
+  function applyVipFailure(state, json, stage, now) {
+    const code = vipResponseCode(json);
+    const status = int(json.status);
+    const message = vipResponseMessage(json);
+    const detail = (message ? message + ' ' : '') + (code ? '（' + code + '）' : '');
+    state.lastErrorCode = code;
+    if (status === 0 && code === 0 && !message) {
+      // Empty or malformed response: the request may have reached KuGou's servers.
+      state.pendingAt = state.pendingAt || now;
+      state.nextAttemptAt = state.pendingAt + VIP_PENDING_RETRY_MS;
+      saveVipClaim(state);
+      logVip('warn', 'VIP 自动领取：' + stage + ' 返回异常内容，稍后先核对领取记录');
+      return 'pending-confirmation';
+    }
+    state.pendingAt = 0;
+    if (code === 20028) {
+      state.nextAttemptAt = now + 4 * 60 * 60 * 1000;
+      saveVipClaim(state);
+      notifyVipOnce(state, 'verify', '自动领取酷狗概念版 VIP 需要先在官方 App 完成验证');
+      return 'need-verify';
+    }
+    if (code === 20017 || code === 20018) {
+      state.nextAttemptAt = now + 30 * 60 * 1000;
+      saveVipClaim(state);
+      notifyVipOnce(state, 'login', '酷狗概念版登录已失效，请重新登录后再领取今日 VIP');
+      return 'need-login';
+    }
+    if (code === 143003) {
+      state.nextAttemptAt = nextShanghaiMidnight(now);
+      saveVipClaim(state);
+      notifyVipOnce(state, 'ended', '酷狗概念版听歌领 VIP 活动当前不可用');
+      return 'unavailable';
+    }
+    if (code === 304003) {
+      state.nextAttemptAt = now + 30 * 60 * 1000;
+      saveVipClaim(state);
+      logVip('warn', 'VIP 自动领取：领取日期未被接受，请检查手机日期' + detail);
+      return 'date-mismatch';
+    }
+    if (code === 20006) {
+      state.nextAttemptAt = now + 4 * 60 * 60 * 1000;
+      saveVipClaim(state);
+      logVip('warn', 'VIP 自动领取：签名未被接受' + detail);
+      return 'signature-error';
+    }
+    state.nextAttemptAt = now + 5 * 60 * 1000;
+    saveVipClaim(state);
+    logVip('warn', 'VIP 自动领取：' + stage + ' 未成功' + detail);
+    return 'error';
+  }
+
+  async function claimDailyVipNow(trigger) {
+    if (!isSignedIn()) return 'need-login';
+    ensureDevice();
+    const uid = currentUserId();
+    const tokenTag = coda.crypto.md5(currentToken(), 'hex').slice(0, 12);
+    const now = Date.now();
+    const day = shanghaiDay(now);
+    let state = loadVipClaim();
+    if (!isObj(state) || str(state.userId) !== uid || str(state.day) !== day) {
+      state = freshVipState(uid, tokenTag, day);
+      saveVipClaim(state);
+    } else if (str(state.tokenTag) !== tokenTag) {
+      // Re-signed in with a fresh token: drop old cooldowns but keep today's
+      // confirmed claim so the same account is never submitted twice.
+      const claimedAt = state.claimedAt || 0;
+      state = freshVipState(uid, tokenTag, day);
+      state.claimedAt = claimedAt;
+      saveVipClaim(state);
+    }
+    if (state.claimedAt > 0) return 'already-claimed';
+    if ((state.nextAttemptAt || 0) > now) return 'cooldown';
+    if (!isObj(state.notified)) state.notified = {};
+    state.lastAttemptAt = now;
+    saveVipClaim(state);
+
+    // Step 1: check this month's claim records. This prevents duplicate
+    // submissions after a timeout or when the user already claimed in-app.
+    let recordResp;
+    try {
+      recordResp = await gatewayRequest('/youth/v1/activity/get_month_vip_record', {
+        method: 'GET', params: { latest_limit: 100 },
+      });
+    } catch (err) {
+      state.nextAttemptAt = Date.now() + 60 * 1000;
+      state.lastErrorCode = 'network';
+      saveVipClaim(state);
+      logVip('warn', 'VIP 自动领取：查询领取记录网络失败（' + ((err && err.message) || '网络错误') + '）');
+      return 'network-error';
+    }
+    const recordJson = recordResp && isObj(recordResp.json) ? recordResp.json : {};
+    if (!vipResponseOK(recordJson)) {
+      return applyVipFailure(state, recordJson, '查询领取记录', Date.now());
+    }
+    if (vipRecordContainsDay(recordJson, day)) {
+      state.claimedAt = Date.now();
+      state.pendingAt = 0;
+      state.nextAttemptAt = 0;
+      state.lastErrorCode = 0;
+      saveVipClaim(state);
+      logVip('info', '今日 VIP 已领取（' + day + '，服务端记录已确认）');
+      return 'already-claimed';
+    }
+    const pendingAt = state.pendingAt || 0;
+    if (pendingAt > 0 && Date.now() - pendingAt < VIP_PENDING_RETRY_MS) {
+      state.nextAttemptAt = pendingAt + VIP_PENDING_RETRY_MS;
+      saveVipClaim(state);
+      logVip('info', '上次领取结果待确认，稍后再核对，不重复提交');
+      return 'pending-confirmation';
+    }
+
+    // Step 2: claim today's one-day VIP.
+    const attemptAt = Date.now();
+    state.pendingAt = attemptAt;
+    state.nextAttemptAt = attemptAt + VIP_PENDING_RETRY_MS;
+    saveVipClaim(state);
+    let claimResp;
+    try {
+      claimResp = await gatewayRequest('/youth/v1/recharge/receive_vip_listen_song', {
+        method: 'POST',
+        params: { source_id: VIP_CLAIM_SOURCE_ID, receive_day: day },
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      });
+    } catch (err) {
+      // The write may still have arrived; keep pendingAt and verify the record
+      // before any later resubmission.
+      state.lastErrorCode = 'network';
+      state.nextAttemptAt = Date.now() + VIP_PENDING_RETRY_MS;
+      saveVipClaim(state);
+      logVip('warn', 'VIP 自动领取：提交领取网络失败（' + ((err && err.message) || '网络错误') + '），稍后先核对记录');
+      return 'network-error';
+    }
+    const claimJson = claimResp && isObj(claimResp.json) ? claimResp.json : {};
+    const claimCode = vipResponseCode(claimJson);
+    if (claimCode === 131001) {
+      state.claimedAt = Date.now();
+      state.pendingAt = 0;
+      state.nextAttemptAt = 0;
+      state.lastErrorCode = 0;
+      saveVipClaim(state);
+      logVip('info', '今日 VIP 已领取（131001，今日已领过）');
+      return 'already-claimed';
+    }
+    if (vipResponseOK(claimJson)) {
+      state.claimedAt = Date.now();
+      state.pendingAt = 0;
+      state.nextAttemptAt = 0;
+      state.lastErrorCode = 0;
+      saveVipClaim(state);
+      logVip('info', '今日 VIP 自动领取成功（' + day + '）');
+      notifyVipOnce(state, 'claimed', '今日酷狗概念版 VIP 已自动领取');
+      return 'claimed';
+    }
+    return applyVipFailure(state, claimJson, '提交领取', Date.now());
+  }
+
+  function runVipClaim(trigger) {
+    if (vipClaimInFlight) {
+      vipClaimPendingTrigger = trigger;
+      return;
+    }
+    vipClaimInFlight = claimDailyVipNow(trigger).catch((err) => {
+      logVip('warn', 'VIP 自动领取：未知错误（' + ((err && err.message) || String(err)) + '）');
+      return 'error';
+    }).then((result) => {
+      vipClaimInFlight = null;
+      const next = vipClaimPendingTrigger;
+      vipClaimPendingTrigger = null;
+      if (next) runVipClaim(next);
+      return result;
+    });
+  }
+
+  function scheduleVipClaimAfterStart() {
+    if (vipClaimStartTimer) clearTimeout(vipClaimStartTimer);
+    vipClaimStartTimer = setTimeout(() => {
+      vipClaimStartTimer = null;
+      runVipClaim('start');
+    }, 1200);
+  }
+
+  // ---------------------------------------------------------------------------
   // CSCC Playback Reporting + History Upload (mirrors KugouPlaybackLogClient)
 
   let csccCipher = null;
@@ -3129,6 +3421,8 @@ module.exports.activate = function (coda) {
 
   async function reportPlayback(event) {
     if (!isSignedIn()) return;
+    if (event.type === 'start') scheduleVipClaimAfterStart();
+    else if (event.type === 'end') runVipClaim('end');
     ensureDevice();
     const f = songFields(event.song);
     const songID = f.mixSongID || f.albumAudioId;

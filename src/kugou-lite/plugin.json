@@ -5,11 +5,11 @@
     "zh-Hans": "酷狗概念版",
     "en": "KuGou Concept"
   },
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "tjcfyf",
   "description": {
-    "zh-Hans": "酷狗概念版独立插件：使用酷狗概念版 App 身份（appid 3116）扫码或短信登录概念版账号，拥有独立于酷狗音乐插件的登录状态。支持搜索、播放、歌单、歌词、评论、首页、排行榜、云盘与听歌记录。",
-    "en": "Standalone KuGou Concept plugin: signs in with the KuGou Concept app identity (appid 3116) via QR code or SMS, with account state independent from the standard KuGou plugin. Supports search, playback, playlists, lyrics, comments, Home, charts, cloud drive and listening history."
+    "zh-Hans": "酷狗概念版独立插件：使用酷狗概念版 App 身份（appid 3116）扫码或短信登录概念版账号，拥有独立于酷狗音乐插件的登录状态。支持搜索、播放、歌单、歌词、评论、首页、排行榜、云盘与听歌记录；听歌后会自动领取酷狗概念版当日免费 VIP。",
+    "en": "Standalone KuGou Concept plugin: signs in with the KuGou Concept app identity (appid 3116) via QR code or SMS, with account state independent from the standard KuGou plugin. Supports search, playback, playlists, lyrics, comments, Home, charts, cloud drive and listening history; automatically claims today's free KuGou Concept VIP after playback starts."
   },
   "main": "index.js",
   "host": ">=0.1.0",

@@ -18,12 +18,13 @@ https://cdn.jsdelivr.net/gh/tjcfyf/Coda-KugouConcept@main/index.json
 
 ## 当前内容
 
-- **酷狗概念版**（`kugou-lite`，版本 1.0.0）
+- **酷狗概念版**（`kugou-lite`，版本 1.0.1）
   - 使用酷狗概念版 App 身份（`appid=3116`、`clientver=11440`、概念版 RSA/AES 与接口签名）发请求
   - 扫码登录：二维码落在 `https://h5.kugou.com/apps/loginQRCode/html/index.html?appid=3116&qrcode=...`，用**酷狗概念版 App** 扫码确认
   - 手机短信登录：概念版 `/v7/send_mobile_code` 与 `/v7/login_by_verifycode` 流程
   - 独立登录态：secret 槽位 `session` / `device` 归属本插件，不与 `kugou` 插件共享；无 `legacy` 承接
   - 功能：搜索、歌曲/歌手/专辑/歌单、标准至母带播放（取决于概念版会员权限）、歌词、评论、首页推荐、每日推荐、私人漫游、排行榜、歌单广场、新碟与热门歌手、个人歌单库、收藏/喜欢、云盘、播放历史与听歌排行、播放上报
+  - **听歌自动领每日 VIP**：登录概念版账号后，每次歌曲开始播放约 1 秒自动检查当日领取记录并调用概念版听歌领 VIP 接口（`/youth/v1/recharge/receive_vip_listen_song`，`source_id=90139`），每次成功都会领取当日 1 天免费 VIP；领取成功、今日已领或已领过（131001）会按账号和北京时间日期缓存，同一天不再重复请求。若领取请求异常超时，会先查月度领取记录确认，避免重复提交。账号未登录时不触发，标准酷狗账号与本插件完全无关。
 
 ## 开发验证
 
