@@ -31,6 +31,9 @@ const ANDROID_SIGN_KEY = 'LnT6xpN3khm36zse0QzvmgTZ3waWdRSA';
 const WEB_SIGN_KEY = 'NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt';
 const PLAY_SALT = 'kgcloudv2';
 const ANDROID_UA = 'Android15-1070-11440-46-0-DiscoveryDRADProtocol-wifi';
+const AUTH_ANDROID_UA = 'Android15-1070-11561-46-0-DiscoveryDRADProtocol-wifi';
+const AUTH_CLIENTVER = '11561';
+const CONCEPT_PLAY_SALT = '185672dd44712f60bb1736df5a377e82';
 const BROWSER_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148';
 const RSA_PUBLIC_KEY = 'MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDECi0Np2UR87scwrvTr72L6oO01rBbbBPriSDFPxr3Z5syug0O24QyQO8bg27+0+4kBzTBTBOZ/WWU0WryL1JSXRTXLgFVxtzIY41Pe7lPOgsfTCn5kZcvKhYKJesKnnJDNr5/abvTGf+rHG3YRwsCHcQ08/q6ifSioBszvb3QiwIDAQAB';
 const CSCC_VERSION = '10597';
@@ -2100,6 +2103,15 @@ module.exports.activate = function (coda) {
     return out;
   }
 
+  function wireQualityFor(quality) {
+    if (quality === 'higher' || quality === 'exhigh') return '320';
+    if (quality === 'lossless') return 'flac';
+    if (quality === 'hires') return 'high';
+    if (quality === 'sky') return 'viper_atmos';
+    if (quality === 'jymaster') return 'viper_clear';
+    return '128';
+  }
+
   function playbackParameters(hash, albumAudioId, albumId, quality, creds, timestamp, clientAppID) {
     const userID = currentUserId(creds);
     const token = currentToken(creds);
@@ -2107,13 +2119,8 @@ module.exports.activate = function (coda) {
     const fileHash = String(hash).toLowerCase();
     const concept = clientAppID ? clientAppID === '3116' : !!(userID && token);
     const playbackAppID = concept ? '3116' : '1005';
-    const keySalt = concept ? '185672dd44712f60bb1736df5a377e82' : '57ae12eb6890223e355ccfcb74edf70d';
-    let wireQuality = '128';
-    if (quality === 'higher' || quality === 'exhigh') wireQuality = '320';
-    else if (quality === 'lossless') wireQuality = 'flac';
-    else if (quality === 'hires') wireQuality = 'high';
-    else if (quality === 'sky') wireQuality = 'viper_atmos';
-    else if (quality === 'jymaster') wireQuality = 'viper_clear';
+    const keySalt = concept ? CONCEPT_PLAY_SALT : '57ae12eb6890223e355ccfcb74edf70d';
+    const wireQuality = wireQualityFor(quality);
 
     const params = {
       mid: mid, dfid: currentDfid(creds), uuid: '-', clienttime: String(timestamp),
@@ -2196,20 +2203,242 @@ module.exports.activate = function (coda) {
     return null;
   }
 
-  async function remoteProbe(url) {
+  function audioContainerKind(bytes) {
+    if (!bytes || typeof bytes.length !== 'number' || bytes.length < 2) return '';
+    const len = bytes.length;
+    const at = (i) => bytes[i] & 0xff;
+    const match = (sig, offset) => {
+      if (offset < 0 || offset + sig.length > len) return false;
+      for (let i = 0; i < sig.length; i++) if (at(offset + i) !== sig.charCodeAt(i)) return false;
+      return true;
+    };
+    if (len >= 12 && match('ftyp', 4)) return 'm4a';
+    if (match('fLaC', 0)) return 'flac';
+    if (match('OggS', 0)) return 'ogg';
+    if (len >= 12 && match('RIFF', 0) && match('WAVE', 8)) return 'wav';
+    if (match('ID3', 0)) {
+      if (len >= 10) {
+        const start = 10 + ((at(6) & 0x7f) << 21) + ((at(7) & 0x7f) << 14) + ((at(8) & 0x7f) << 7) + (at(9) & 0x7f);
+        if (start + 4 <= len) {
+          if (match('fLaC', start)) return 'flac';
+          if (at(start) === 0xff && (at(start + 1) & 0xe0) === 0xe0) return 'mp3';
+        }
+      }
+      return 'mp3';
+    }
+    if (at(0) === 0xff && (at(1) & 0xe0) === 0xe0) return (at(1) & 0x06) === 0 ? 'aac' : 'mp3';
+    return '';
+  }
+
+  function audioHexHead(bytes, count) {
+    if (!bytes || !bytes.length) return '';
+    const out = [];
+    const len = Math.min(bytes.length, count || 12);
+    for (let i = 0; i < len; i++) {
+      const h = (bytes[i] & 0xff).toString(16);
+      out.push(h.length < 2 ? '0' + h : h);
+    }
+    return out.join(' ');
+  }
+
+  function audioURLSummary(url) {
+    const s = String(url || '');
+    const m = /^https?:\/\/([^/?#]+)([^?#]*)/i.exec(s);
+    if (!m) return 'malformed-url';
+    const ext = /\.([a-z0-9]{1,6})$/i.exec(m[2]);
+    return m[1] + (ext ? ' *.' + ext[1].toLowerCase() : '');
+  }
+
+  const audioProbeCache = new Map();
+  const audioBadLogged = new Set();
+  function logAudio(message) {
     try {
-      const resp = await coda.net.fetch(url, {
+      const fn = coda.log.warn || coda.log.info;
+      if (fn) fn.call(coda.log, 'kugou-lite audio: ' + message);
+    } catch (_) {}
+  }
+  function logBadAudioOnce(key, message) {
+    if (audioBadLogged.has(key)) return;
+    if (audioBadLogged.size > 80) audioBadLogged.clear();
+    audioBadLogged.add(key);
+    logAudio(message);
+  }
+
+  // Fetch the first few KB of a resolved URL and check for a real audio
+  // container. Some Concept CDN replies are HTTP 200 but contain an error or
+  // encrypted preview; passing those to the player only shows a VIP failure.
+  function inspectAudioURL(url) {
+    const key = String(url);
+    if (audioProbeCache.has(key)) return audioProbeCache.get(key);
+    const job = (async () => {
+      let resp;
+      try {
+        resp = await coda.net.fetch(url, {
+          method: 'GET',
+          headers: { Range: 'bytes=0-4095', 'User-Agent': ANDROID_UA, Accept: '*/*' },
+          cookies: false,
+          timeout: 6000,
+        });
+      } catch (e) {
+        return { ok: false, unknown: true, status: 0, kind: 'network', error: str(e && e.message), bytes: null };
+      }
+      const status = int(resp.status);
+      if (status !== 200 && status !== 206) {
+        return { ok: false, status: status, kind: 'http', contentType: '', bytes: null };
+      }
+      let bytes;
+      try { bytes = await resp.bytes(); } catch (_) {
+        return { ok: false, unknown: true, status: status, kind: 'network', contentType: '', bytes: null };
+      }
+      const kind = audioContainerKind(bytes);
+      let type = '';
+      try { type = resp.headers && resp.headers.get ? str(resp.headers.get('content-type')).toLowerCase() : ''; } catch (_) {}
+      return { ok: !!kind, status: status, kind: kind || 'not-audio', contentType: type, bytes: bytes };
+    })();
+    audioProbeCache.set(key, job);
+    if (audioProbeCache.size > 120) {
+      const oldest = audioProbeCache.keys().next().value;
+      if (oldest !== undefined) audioProbeCache.delete(oldest);
+    }
+    return job;
+  }
+
+  async function validateAudioURL(url, context) {
+    const probe = await inspectAudioURL(url);
+    if (probe.ok) return { ok: true, probe: probe };
+    if (probe.unknown) return { ok: true, probe: probe, uncertain: true };
+    logBadAudioOnce('bad:' + String(url), (context || '取链') + '返回非音频内容 ' + audioURLSummary(url)
+      + ' HTTP=' + probe.status + ' type=' + (probe.contentType || '?') + ' kind=' + probe.kind
+      + ' head=' + (audioHexHead(probe.bytes, 12) || '-'));
+    return { ok: false, probe: probe };
+  }
+
+  async function remoteProbe(url) {
+    const probe = await inspectAudioURL(url);
+    if (!probe.ok || !probe.bytes) return null;
+    return parseFlacHeader(probe.bytes);
+  }
+
+  const conceptAuthTicketCache = new Map();
+
+  async function conceptAuthTicket(hash, albumAudioId) {
+    const h = String(hash).toLowerCase();
+    const key = h + ':' + (albumAudioId || '0');
+    const cached = conceptAuthTicketCache.get(key);
+    if (cached && cached.expires > Date.now()) return cached.value;
+    let json;
+    try {
+      json = (await gatewayRequest('/v1/authorization', {
         method: 'GET',
-        headers: { Range: 'bytes=0-4095', 'User-Agent': ANDROID_UA },
-        cookies: false,
-        timeout: 6000,
-      });
-      if (resp.status !== 200 && resp.status !== 206) return null;
-      const bytes = await resp.bytes();
-      return parseFlacHeader(bytes);
-    } catch (_) {
+        params: {
+          authorization: '',
+          module_id: '51',
+          album_audio_id: isIntegerStr(albumAudioId) ? String(parseInt(albumAudioId, 10)) : '0',
+          hash: h,
+          clientver: AUTH_CLIENTVER,
+        },
+        headers: { 'x-router': 'trackercdngz.kugou.com' },
+      })).json;
+    } catch (e) {
+      logAudio('auth ticket request failed: ' + str(e && e.message));
       return null;
     }
+    const data = isObj(json.data) ? json.data : {};
+    const auth = str(data.auth);
+    if (!auth) {
+      const code = int(firstDef(json.errcode, json.error_code));
+      logAudio('auth ticket unavailable: errcode=' + code + ' status=' + int(json.status));
+      return null;
+    }
+    const value = { auth: auth, openTime: str(firstDef(data.open_time, data.opentime)) || '0' };
+    conceptAuthTicketCache.set(key, { value: value, expires: Date.now() + 10 * 60 * 1000 });
+    if (conceptAuthTicketCache.size > 80) {
+      const oldest = conceptAuthTicketCache.keys().next().value;
+      if (oldest !== undefined) conceptAuthTicketCache.delete(oldest);
+    }
+    return value;
+  }
+
+  // Concept's newer playback flow: exchange an auth ticket for /tracker/v5/url.
+  async function conceptAuthURLOnce(hash, albumAudioId, albumId, requestedQuality) {
+    if (!isSignedIn()) return null;
+    ensureDevice();
+    const uid = currentUserId(), tok = currentToken(), mid = currentMid(), dfid = currentDfid();
+    const h = String(hash).toLowerCase();
+    const ticket = await conceptAuthTicket(h, albumAudioId);
+    if (!ticket) return null;
+    const now = String(Math.floor(Date.now() / 1000));
+    const aid = isIntegerStr(albumAudioId) ? String(parseInt(albumAudioId, 10)) : '0';
+    const params = {
+      appid: APPID, clientver: AUTH_CLIENTVER, uuid: '-', clienttime: now,
+      mid: mid, dfid: dfid, userid: uid, token: tok,
+      album_id: isIntegerStr(albumId) ? String(parseInt(albumId, 10)) : '0',
+      area_code: '1',
+      hash: h,
+      need_m: '0',
+      ssa_flag: 'is_fromtrack',
+      version: '11430',
+      open_time: ticket.openTime,
+      ptype: '0',
+      need_ogg: '1',
+      page_id: '967177915',
+      auth: ticket.auth,
+      mtype: '0',
+      quality: wireQualityFor(requestedQuality),
+      album_audio_id: aid,
+      behavior: 'play',
+      module: '',
+      pid: '411',
+      module_id: '51',
+      cmd: '26',
+      ppage_id: '356753938,823673182,967485191',
+      pidversion: '3001',
+      cdnBackup: '1',
+      key: coda.crypto.md5(h + CONCEPT_PLAY_SALT + APPID + mid + uid, 'hex'),
+    };
+    params.signature = androidSignature(params, '');
+    let resp;
+    try {
+      resp = await rawRequest('/tracker/v5/url', {
+        baseURL: GATEWAY, method: 'GET', params: params,
+        headers: {
+          'User-Agent': AUTH_ANDROID_UA,
+          'kg-rc': '1', 'kg-thash': '5d816a0', 'kg-rec': '1',
+          'kg-rf': 'B9EDA08A64250DEFFBCADDEE00F8F25F',
+          mid: mid, dfid: dfid, clienttime: now, Cookie: cookieHeader(),
+        },
+      });
+    } catch (e) {
+      logAudio('auth url request failed: ' + str(e && e.message));
+      return null;
+    }
+    const rawUrl = extractPlaybackURL(resp.json);
+    if (!rawUrl) {
+      const code = int(firstDef(resp.json.errcode, resp.json.error_code));
+      logAudio('auth url missing address: errcode=' + code + ' status=' + int(resp.json.status));
+      return null;
+    }
+    const checked = await validateAudioURL(rawUrl, '概念版 auth 取链');
+    if (!checked.ok) return null;
+    const file = isObj(resp.json.data) ? resp.json.data : resp.json;
+    const direct = bitrateBPS(num(firstDef(file.bitRate, file.bitrate, file.bit_rate)));
+    const size = num(firstDef(file.fileSize, file.filesize, file.file_size));
+    const dur = num(firstDef(file.timeLength, file.timelength, file.time_length));
+    let served = playbackQualityIn(resp.json);
+    const parsed = checked.probe && checked.probe.bytes ? parseFlacHeader(checked.probe.bytes) : null;
+    if (isExtended(requestedQuality)) {
+      served = extendedTier(requestedQuality, int(file.is_hash_backup) === 1, parsed && parsed.tier, parsed && parsed.channels) || (parsed && parsed.tier) || served;
+    } else if (served === 'lossless' || served === 'hires' || (!served && (requestedQuality === 'lossless' || requestedQuality === 'hires'))) {
+      served = (parsed && parsed.tier) || served;
+    }
+    const title = served ? formatTierTitle(served, direct, size, dur) : undefined;
+    return {
+      url: rawUrl,
+      quality: served,
+      title: title,
+      bitrate: direct ? Math.round(direct) : undefined,
+      size: size > 0 ? Math.round(size) : undefined,
+    };
   }
 
   function playbackQualityIn(json) {
@@ -2265,13 +2494,16 @@ module.exports.activate = function (coda) {
       const params = playbackParameters(hash, albumAudioId, albumId, requestedQuality, attempt.creds, Math.floor(Date.now() / 1000), profile);
       let resp;
       try {
+        const headers = {
+          'x-router': 'trackercdn.kugou.com', 'User-Agent': ANDROID_UA,
+          mid: params.mid || '-', dfid: params.dfid || '-', clienttime: params.clienttime || '',
+          'kg-rc': '1', 'kg-thash': '5d816a0', 'kg-rec': '1',
+          'kg-rf': 'B9EDA08A64250DEFFBCADDEE00F8F25F',
+        };
+        const ck = cookieHeader(attempt.creds);
+        if (ck) headers.Cookie = ck;
         resp = await rawRequest('/v5/url', {
-          baseURL: GATEWAY, method: 'GET', params: params,
-          headers: {
-            'x-router': 'trackercdn.kugou.com', 'User-Agent': ANDROID_UA,
-            mid: params.mid || '-', dfid: params.dfid || '-', clienttime: params.clienttime || '',
-            'kg-rc': '1', 'kg-thash': '5d816a0',
-          },
+          baseURL: GATEWAY, method: 'GET', params: params, headers: headers,
         });
       } catch (e) {
         if (!refusal) refusal = e;
@@ -2282,15 +2514,21 @@ module.exports.activate = function (coda) {
         if (!refusal || !refusal.kind) refusal = playbackErrorFrom(resp.json, signed);
         continue;
       }
+      const checked = await validateAudioURL(rawUrl, attempt.appid === '3116' ? '概念版旧版取链' : '匿名旧版取链');
+      if (!checked.ok) {
+        if (!refusal || !refusal.kind) {
+          refusal = { kind: 'no-stream', permission: false, code: 'no-stream', message: '取到的音频地址无法播放' };
+        }
+        continue;
+      }
       const file = isObj(resp.json.data) ? resp.json.data : resp.json;
       const direct = bitrateBPS(num(firstDef(file.bitRate, file.bitrate, file.bit_rate)));
       const reported = playbackQualityIn(resp.json);
+      const probe = checked.probe && checked.probe.bytes ? parseFlacHeader(checked.probe.bytes) : null;
       let served;
       if (isExtended(requestedQuality)) {
-        const probe = await remoteProbe(rawUrl);
         served = extendedTier(requestedQuality, int(file.is_hash_backup) === 1, probe && probe.tier, probe && probe.channels) || (probe && probe.tier) || reported;
       } else if (reported === 'lossless' || reported === 'hires' || (!reported && (requestedQuality === 'lossless' || requestedQuality === 'hires'))) {
-        const probe = await remoteProbe(rawUrl);
         served = (probe && probe.tier) || reported;
       } else {
         served = reported;
@@ -2329,9 +2567,11 @@ module.exports.activate = function (coda) {
     try { json = JSON.parse(text); } catch (_) { return null; }
     const url = extractPlaybackURL(json);
     if (!url) return null;
+    const checked = await validateAudioURL(url, '旧版 i/v2 取链');
+    if (!checked.ok) return null;
     let q = playbackQualityIn(json);
-    if (q === 'lossless' || q === 'hires') {
-      const probe = await remoteProbe(url);
+    if (q === 'lossless' || q === 'hires' || (!q && checked.probe && checked.probe.bytes && parseFlacHeader(checked.probe.bytes))) {
+      const probe = checked.probe && checked.probe.bytes ? parseFlacHeader(checked.probe.bytes) : null;
       if (probe && probe.tier) q = probe.tier;
     }
     return { url: url, quality: q };
@@ -2355,9 +2595,11 @@ module.exports.activate = function (coda) {
     try { json = await resp.json(); } catch (_) { return null; }
     const url = extractPlaybackURL(json);
     if (!url) return null;
+    const checked = await validateAudioURL(url, '网页版取链');
+    if (!checked.ok) return null;
     let q = playbackQualityIn(json);
-    if (q === 'lossless' || q === 'hires') {
-      const probe = await remoteProbe(url);
+    if (q === 'lossless' || q === 'hires' || (!q && checked.probe && checked.probe.bytes && parseFlacHeader(checked.probe.bytes))) {
+      const probe = checked.probe && checked.probe.bytes ? parseFlacHeader(checked.probe.bytes) : null;
       if (probe && probe.tier) q = probe.tier;
     }
     return { url: url, quality: q };
@@ -2372,6 +2614,12 @@ module.exports.activate = function (coda) {
       return tierRank(cand.quality) >= tierRank(quality);
     };
     for (const hash of hashes) {
+      if (isSignedIn()) {
+        try {
+          const authCand = await conceptAuthURLOnce(hash, albumAudioId, albumId, quality);
+          if (authCand && authCand.url && consider(authCand)) return best;
+        } catch (_) {}
+      }
       const latest = await upstreamSongURLOnce(hash, albumAudioId, albumId, quality);
       if (latest.result && latest.result.url) {
         if (consider(latest.result)) return best;

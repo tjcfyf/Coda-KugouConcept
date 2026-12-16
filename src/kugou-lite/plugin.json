@@ -5,11 +5,11 @@
     "zh-Hans": "酷狗概念版",
     "en": "KuGou Concept"
   },
-  "version": "1.0.1",
+  "version": "1.0.2",
   "author": "tjcfyf",
   "description": {
-    "zh-Hans": "酷狗概念版独立插件：使用酷狗概念版 App 身份（appid 3116）扫码或短信登录概念版账号，拥有独立于酷狗音乐插件的登录状态。支持搜索、播放、歌单、歌词、评论、首页、排行榜、云盘与听歌记录；听歌后会自动领取酷狗概念版当日免费 VIP。",
-    "en": "Standalone KuGou Concept plugin: signs in with the KuGou Concept app identity (appid 3116) via QR code or SMS, with account state independent from the standard KuGou plugin. Supports search, playback, playlists, lyrics, comments, Home, charts, cloud drive and listening history; automatically claims today's free KuGou Concept VIP after playback starts."
+    "zh-Hans": "酷狗概念版独立插件：使用酷狗概念版 App 身份（appid 3116）扫码或短信登录概念版账号，拥有独立于酷狗音乐插件的登录状态。支持搜索、播放、歌单、歌词、评论、首页、排行榜、云盘与听歌记录；听歌后会自动领取酷狗概念版当日免费 VIP。1.0.2 修复播放取链：使用概念版授权取链并校验返回音频，取不到可播放音源时自动回退。",
+    "en": "Standalone KuGou Concept plugin for Koda with the Concept app identity (appid 3116), independent account state, search, playback, playlists, lyrics, comments, Home, charts, cloud drive, listening history, and automatic daily VIP claim after playback starts. 1.0.2 fixes playback URL resolution with Concept authorization, validates returned audio, and falls back when a URL is not playable."
   },
   "main": "index.js",
   "host": ">=0.1.0",
