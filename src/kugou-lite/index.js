@@ -3772,33 +3772,262 @@ module.exports.activate = function (coda) {
   // ---------------------------------------------------------------------------
   // Auth: QR, Validate, Membership
 
-  function parseMembership(json) {
-    if (int(json.status) !== 1 || !isObj(json.data)) return { name: '会员状态未知' };
-    const data = json.data;
-    const type = int(data.vip_type);
-    const products = Array.isArray(data.busi_vip) ? data.busi_vip : [];
-    const activeConcept = products.find(function (item) {
-      return isObj(item) && int(item.is_vip) === 1 && (str(item.busi_type) === '' || str(item.busi_type) === 'concept') &&
-        (str(item.product_type) === '' || str(item.product_type) === 'svip');
-    });
-    // `get_union_vip` in concept mode can report the entitlement through
-    // busi_vip[] even when the top-level vip_type is absent or zero.
-    if (!activeConcept && type <= 0) return { name: '非会员', isMember: false };
-    const expRaw = firstDef(activeConcept && activeConcept.expire_time, activeConcept && activeConcept.vip_end_time,
-      data.expire_time, data.vip_end_time, data.end_time);
-    if (expRaw !== undefined && expRaw !== null && str(expRaw) !== '' && str(expRaw) !== '0') {
-      const expMs = typeof expRaw === 'number' ? (expRaw > 1e11 ? expRaw : expRaw * 1000) : parseShanghaiDateMS(expRaw);
-      if (expMs !== undefined && expMs <= Date.now()) return { name: '非会员', isMember: false };
+  function membershipDateMS(value) {
+    if (value === undefined || value === null) return undefined;
+    if (typeof value === 'number' || /^-?\d+(?:\.\d+)?$/.test(str(value))) {
+      const n = Number(value);
+      if (!isFinite(n) || n <= 0) return undefined;
+      if (n >= 19000101 && n <= 29991231 && Math.floor(n) === n) {
+        return membershipDateMS(String(n));
+      }
+      if (n > 1e11) return Math.round(n);
+      if (n > 1e8) return Math.round(n * 1000);
+      return undefined;
     }
-    const vipName = str(firstDef(activeConcept && activeConcept.vip_name, data.vip_name));
-    const userType = int(data.user_type);
-    if (vipName === '超级VIP' || type === 6 || (userType > 0 && (userType & 16) !== 0)) {
-      return { name: '超级VIP', isMember: true };
+    let text = str(value);
+    if (!text) return undefined;
+    if (/^\d{8}$/.test(text)) {
+      text = text.slice(0, 4) + '-' + text.slice(4, 6) + '-' + text.slice(6, 8);
     }
-    if (vipName === '豪华VIP' || type === 11) return { name: '豪华VIP', isMember: true };
-    return { name: 'VIP会员', isMember: true };
+    const parsed = parseShanghaiDateMS(text);
+    if (parsed !== undefined) return parsed;
+    const ms = Date.parse(text);
+    return isFinite(ms) ? ms : undefined;
   }
 
+  function looksLikeMembershipEntry(value) {
+    if (!isObj(value)) return false;
+    const keys = ['is_vip', 'isvip', 'isVip', 'vip_type', 'vipType', 'viptype', 'vip_name',
+      'expire_time', 'vip_end_time', 'paid_vip_expire_time', 'vip_y_endtime', 'm_y_endtime'];
+    return keys.some((key) => value[key] !== undefined && value[key] !== null && str(value[key]) !== '');
+  }
+
+  function collectMembershipEntries(value, result) {
+    if (Array.isArray(value)) {
+      value.forEach((item) => collectMembershipEntries(item, result));
+      return;
+    }
+    if (!isObj(value)) return;
+    if (looksLikeMembershipEntry(value)) {
+      result.push(value);
+      return;
+    }
+    Object.keys(value).forEach((key) => collectMembershipEntries(value[key], result));
+  }
+
+  function namedMembershipValues(node, names, result, depth) {
+    if (!node || depth > 8) return;
+    if (Array.isArray(node)) {
+      node.forEach((item) => namedMembershipValues(item, names, result, depth + 1));
+      return;
+    }
+    if (!isObj(node)) return;
+    Object.keys(node).forEach((key) => {
+      const lower = key.toLowerCase();
+      if (names.indexOf(lower) >= 0) {
+        collectMembershipEntries(node[key], result);
+      } else {
+        namedMembershipValues(node[key], names, result, depth + 1);
+      }
+    });
+  }
+
+  function hasNamedMembershipField(node, names, depth) {
+    if (!node || depth > 8) return false;
+    if (Array.isArray(node)) return node.some((item) => hasNamedMembershipField(item, names, depth + 1));
+    if (!isObj(node)) return false;
+    return Object.keys(node).some((key) => {
+      const lower = key.toLowerCase();
+      return names.indexOf(lower) >= 0 || hasNamedMembershipField(node[key], names, depth + 1);
+    });
+  }
+
+  function membershipExpiryFromEntry(entry) {
+    const keys = ['paid_vip_expire_time', 'vip_end_time', 'expire_time', 'end_time',
+      'su_vip_end_time', 'vip_y_endtime', 'm_y_endtime', 'su_vip_y_endtime', 'vip_clearday',
+      'expiresAt', 'expireAt', 'expire_time_ms', 'vip_endtime', 'expire_at'];
+    const wanted = {};
+    keys.forEach((key) => { wanted[key.toLowerCase()] = true; });
+    for (let k = 0; k < keys.length; k++) {
+      const found = [];
+      (function walk(val, depth) {
+        if (!val || depth > 6) return;
+        if (Array.isArray(val)) { val.forEach((item) => walk(item, depth + 1)); return; }
+        if (!isObj(val)) return;
+        Object.keys(val).forEach((key) => {
+          if (key.toLowerCase() === keys[k]) found.push(val[key]);
+          else if (!wanted[key.toLowerCase()]) walk(val[key], depth + 1);
+        });
+      })(entry, 0);
+      let best;
+      found.forEach((raw) => {
+        const ms = membershipDateMS(raw);
+        if (ms !== undefined && ms > 0 && (best === undefined || ms > best)) best = ms;
+      });
+      if (best !== undefined) return best;
+    }
+    return undefined;
+  }
+
+  function membershipEntryActive(entry, now) {
+    const product = str(firstDef(entry.product_type, entry.productType)).toLowerCase();
+    if (product && product !== 'svip' && product !== 'concept' && product !== 'vip') return false;
+    const flagRaw = firstDef(entry.is_vip, entry.isvip, entry.isVip, entry.vip_flag);
+    const typeRaw = firstDef(entry.vip_type, entry.vipType, entry.viptype);
+    let active = false;
+    if (flagRaw !== undefined && flagRaw !== null && str(flagRaw) !== '') {
+      active = flagRaw === true || int(flagRaw) === 1 || str(flagRaw).toLowerCase() === 'true';
+    } else if (typeRaw !== undefined && typeRaw !== null && str(typeRaw) !== '') {
+      active = int(typeRaw) > 0;
+    } else {
+      const exp = membershipExpiryFromEntry(entry);
+      active = exp !== undefined && exp > now;
+    }
+    if (!active) return false;
+    const exp = membershipExpiryFromEntry(entry);
+    // An expired paid entitlement must not keep reporting membership when an
+    // endpoint forgets to clear is_vip.
+    if (exp !== undefined && exp <= now) return false;
+    return true;
+  }
+
+  function membershipEntryName(entry, concept) {
+    const vipName = str(firstDef(entry.vip_name, entry.vipName, entry.vip_tname, entry.name));
+    const type = int(firstDef(entry.vip_type, entry.vipType, entry.viptype));
+    const userType = int(entry.user_type);
+    if (vipName === '超级VIP' || type === 6 || (userType > 0 && (userType & 16) !== 0)) return '超级VIP';
+    if (vipName === '豪华VIP' || type === 11) return '豪华VIP';
+    if (vipName === 'VIP会员' || vipName === '概念版VIP') return 'VIP会员';
+    if (vipName && /VIP|会员/i.test(vipName)) return vipName === '概念版VIP' ? 'VIP会员' : vipName;
+    if (concept) return 'VIP会员';
+    return type === 6 ? '超级VIP' : 'VIP会员';
+  }
+
+  function bestActiveMembership(entries, concept, now) {
+    let best;
+    entries.forEach((entry) => {
+      if (!membershipEntryActive(entry, now)) return;
+      const candidate = {
+        name: membershipEntryName(entry, concept),
+        isMember: true,
+        expiresAt: membershipExpiryFromEntry(entry),
+      };
+      if (!best) { best = candidate; return; }
+      const bestExp = best.expiresAt || 0;
+      const nextExp = candidate.expiresAt || 0;
+      if (nextExp > bestExp || (nextExp === bestExp && candidate.name === '超级VIP' && best.name !== '超级VIP')) {
+        best = candidate;
+      }
+    });
+    return best;
+  }
+
+  /// Evaluates both the current `/kugouvip/v1/batch_union_vipinfo` shape
+  /// (`main_vip_list[]` / `busi_vip_list[]`) and the older `/v1/get_union_vip`
+  /// shape (`data.vip_type` + `busi_vip` array or userid map). The user's paid
+  /// 概念版 entitlement lives in the concept business list with its expiry in
+  /// `paid_vip_expire_time`; the old parser only looked for an array-shaped
+  /// `busi_vip` and dropped the expiry, so settings could stay stuck on 非会员.
+  function parseMembership(json) {
+    if (!isObj(json) || int(json.status) !== 1 || !isObj(json.data)) {
+      return { name: '会员状态未知', isMember: false, unknown: true };
+    }
+    const now = Date.now();
+    const busiEntries = [];
+    namedMembershipValues(json, ['busi_vip', 'busi_vip_list', 'busi_vipinfo', 'busi_vip_info'], busiEntries, 0);
+    const mainEntries = [];
+    namedMembershipValues(json, ['main_vip', 'main_vip_list', 'main_vipinfo', 'main_vip_info', 'vipinfo'], mainEntries, 0);
+    const candidates = [];
+    const busiBest = bestActiveMembership(busiEntries, true, now);
+    if (busiBest) candidates.push(busiBest);
+    const mainBest = bestActiveMembership(mainEntries, false, now);
+    if (mainBest) candidates.push(mainBest);
+    const data = json.data;
+    if (looksLikeMembershipEntry(data) && membershipEntryActive(data, now)) {
+      candidates.push({
+        name: membershipEntryName(data, true),
+        isMember: true,
+        expiresAt: membershipExpiryFromEntry(data),
+      });
+    }
+    if (candidates.length) {
+      let best = candidates[0];
+      candidates.forEach((candidate) => {
+        const bestExp = best.expiresAt || 0;
+        const nextExp = candidate.expiresAt || 0;
+        if (nextExp > bestExp || (nextExp === bestExp && candidate.name === '超级VIP' && best.name !== '超级VIP')) {
+          best = candidate;
+        }
+      });
+      return best;
+    }
+    const definite = busiEntries.length > 0 || mainEntries.length > 0
+      || hasNamedMembershipField(json, ['busi_vip', 'busi_vip_list', 'busi_vipinfo', 'main_vip', 'main_vip_list', 'main_vipinfo', 'vipinfo'], 0)
+      || data.vip_type !== undefined || data.vipType !== undefined || data.is_vip !== undefined;
+    if (definite) return { name: '非会员', isMember: false };
+    return { name: '会员状态未知', isMember: false, unknown: true };
+  }
+
+  async function batchConceptMembership(credentials) {
+    const uid = currentUserId(credentials), tok = currentToken(credentials);
+    if (!uid || !tok) return null;
+    const mid = currentMid(credentials), dfid = currentDfid(credentials);
+    const data = {
+      product_type: 'svip',
+      busi_type: 'concept',
+      useridlist: [int(uid)],
+      get_type: 3,
+    };
+    const bodyText = JSON.stringify(data);
+    const clienttime = String(Math.floor(Date.now() / 1000));
+    const params = {
+      appid: APPID, clientver: '11621', mid: mid, uuid: '-', dfid: dfid,
+      kugouid: uid, clienttoken: tok, clientappid: APPID, srcappid: '2919', clienttime: clienttime,
+    };
+    params.signature = androidSignature(params, bodyText);
+    const cookie = 'userid=' + uid + '; token=' + tok + '; KUGOU_API_MID=' + mid + '; dfid=' + dfid;
+    const resp = await rawRequest('/kugouvip/v1/batch_union_vipinfo', {
+      baseURL: GATEWAY, method: 'POST', params: params, body: bodyText,
+      headers: {
+        'User-Agent': 'Android16-1070-11621-130-0-mobileCallProtocol-wifi',
+        'Content-Type': 'application/json', 'KG-FAKE': uid, Cookie: cookie,
+        dfid: dfid, mid: mid,
+      },
+    });
+    return parseMembership(resp.json);
+  }
+
+  async function legacyUnionMembership(credentials) {
+    const uid = currentUserId(credentials), tok = currentToken(credentials);
+    const mid = currentMid(credentials), dfid = currentDfid(credentials);
+    const params = {
+      appid: APPID, clientver: CLIENTVER, clienttime: String(Math.floor(Date.now() / 1000)),
+      mid: mid, dfid: dfid, uuid: '-', busi_type: 'concept', product_type: 'svip',
+      opt_product_types: 'dvip,qvip', userid: uid, token: tok,
+    };
+    params.signature = androidSignature(params, '');
+    const resp = await rawRequest('/v1/get_union_vip', {
+      baseURL: 'https://kugouvip.kugou.com', method: 'GET', params: params,
+      headers: { 'User-Agent': ANDROID_UA, mid: mid, dfid: dfid },
+    });
+    return parseMembership(resp.json);
+  }
+
+  function pickMembershipResult(results) {
+    const active = results.filter((item) => item && item.isMember === true);
+    if (active.length) {
+      let best = active[0];
+      active.forEach((item) => {
+        const bestExp = best.expiresAt || 0;
+        const nextExp = item.expiresAt || 0;
+        if (nextExp > bestExp || (nextExp === bestExp && item.name === '超级VIP' && best.name !== '超级VIP')) best = item;
+      });
+      return best;
+    }
+    const definite = results.find((item) => item && item.isMember === false && !item.unknown);
+    if (definite) return { name: '非会员', isMember: false };
+    return { name: '会员状态未知', isMember: false, unknown: true };
+  }
   // ---------------------------------------------------------------------------
   // Registration
 
@@ -3892,22 +4121,23 @@ module.exports.activate = function (coda) {
           return flag === 1 ? 'valid' : (flag === 0 ? 'invalid' : 'unknown');
         },
         async getMembership(credentials) {
-          const uid = currentUserId(credentials), tok = currentToken(credentials);
-          const mid = currentMid(credentials), dfid = currentDfid(credentials);
-          const params = {
-            appid: APPID, clientver: CLIENTVER, clienttime: String(Math.floor(Date.now() / 1000)),
-            mid: mid, dfid: dfid, uuid: '-', busi_type: 'concept', product_type: 'svip',
-            opt_product_types: 'dvip,qvip', userid: uid, token: tok,
-          };
-          params.signature = androidSignature(params, '');
-          const resp = await rawRequest('/v1/get_union_vip', {
-            baseURL: 'https://kugouvip.kugou.com', method: 'GET', params: params,
-            headers: { 'User-Agent': ANDROID_UA, mid: mid, dfid: dfid },
-          });
-          const membership = parseMembership(resp.json);
+          const results = [];
+          try {
+            results.push(await batchConceptMembership(credentials));
+          } catch (err) {
+            logVip('warn', '批量会员查询失败：' + ((err && err.message) || '网络错误'));
+          }
+          try {
+            results.push(await legacyUnionMembership(credentials));
+          } catch (err) {
+            logVip('warn', '联合会员查询失败：' + ((err && err.message) || '网络错误'));
+          }
+          const membership = pickMembershipResult(results);
           if (membership && membership.isMember) rememberVipType(1, 60 * 60 * 1000);
+          const expiry = membership && membership.expiresAt
+            ? new Date(membership.expiresAt + VIP_SHANGHAI_OFFSET_MS).toISOString().slice(0, 10) : '无';
           logVip('info', '会员查询：' + str(membership && membership.name)
-            + ' status=' + int(resp.json.status) + ' vipType=' + int(resp.json.data && resp.json.data.vip_type));
+            + ' expiresAt=' + expiry + ' results=' + results.map((item) => item ? str(item.name) + ':' + (item.expiresAt ? '1' : '0') : 'null').join(','));
           return membership;
         },
       },
