@@ -236,8 +236,30 @@ module.exports.activate = function (coda) {
   // Session & Device state
 
   let auth = {};
+  // The gateway's /v1/authorization requires the per-session auth ticket from
+  // /v1/user_verify (normally carried as the `auth` cookie by the official app).
+  // Keep it only in memory and tie it to the current uid/token.
+  const USER_AUTH_TTL_MS = 30 * 60 * 1000;
+  let conceptUserAuth = { uid: '', token: '', value: '', expiresAt: 0 };
   let cachedUserPlaylists = [];
   let cachedLikedListId = null;
+
+  function rememberUserAuth(uid, token, value) {
+    const u = str(uid), t = str(token), v = str(value);
+    if (!u || !t || !v) return '';
+    conceptUserAuth = { uid: u, token: t, value: v, expiresAt: Date.now() + USER_AUTH_TTL_MS };
+    return v;
+  }
+  function cachedUserAuth(creds) {
+    const c = creds || auth;
+    const uid = currentUserId(c), tok = currentToken(c);
+    if (!uid || !tok || !conceptUserAuth.value) return '';
+    if (conceptUserAuth.uid !== uid || conceptUserAuth.token !== tok || conceptUserAuth.expiresAt <= Date.now()) return '';
+    return conceptUserAuth.value;
+  }
+  function clearUserAuth() {
+    conceptUserAuth = { uid: '', token: '', value: '', expiresAt: 0 };
+  }
 
   function loadStoredDevice() {
     try {
@@ -337,6 +359,8 @@ module.exports.activate = function (coda) {
     const dfid = currentDfid(c);
     const vip = currentVipType(c);
     const items = [['userid', uid], ['token', tok], ['KUGOU_API_MID', mid], ['dfid', dfid]];
+    const userAuth = cachedUserAuth(c);
+    if (userAuth) items.push(['auth', userAuth]);
     if (vip > 0) {
       items.push(['vipType', String(vip)], ['viptype', String(vip)]);
     }
@@ -2357,42 +2381,99 @@ module.exports.activate = function (coda) {
 
   const conceptAuthTicketCache = new Map();
 
-  async function conceptAuthTicket(hash, albumAudioId) {
-    const h = String(hash).toLowerCase();
-    const key = h + ':' + (albumAudioId || '0');
-    const cached = conceptAuthTicketCache.get(key);
-    if (cached && cached.expires > Date.now()) return cached.value;
+  // Fetch the account ticket used as both `authorization` and the `auth` cookie
+  // by /v1/authorization. It is the same call the official app makes before
+  // requesting a playback ticket; without it the gateway replies 35002.
+  async function ensureUserAuth(creds, force) {
+    const c = creds || auth;
+    const uid = currentUserId(c), tok = currentToken(c);
+    if (!uid || !tok) return '';
+    if (!force) {
+      const cached = cachedUserAuth(c);
+      if (cached) return cached;
+    }
+    ensureDevice();
+    const now = String(Math.floor(Date.now() / 1000));
+    const params = {
+      appid: APPID, clientver: CLIENTVER, clienttime: now,
+      mid: currentMid(c), dfid: currentDfid(c), uuid: '-',
+      userid: uid, token: tok, module_id: '51',
+    };
+    params.signature = androidSignature(params, '');
     let json;
     try {
-      json = (await gatewayRequest('/v1/authorization', {
-        method: 'GET',
-        params: {
-          authorization: '',
-          module_id: '51',
-          album_audio_id: isIntegerStr(albumAudioId) ? String(parseInt(albumAudioId, 10)) : '0',
-          hash: h,
-          clientver: AUTH_CLIENTVER,
+      json = (await rawRequest('/v1/user_verify', {
+        baseURL: GATEWAY, method: 'GET', params: params,
+        headers: {
+          'User-Agent': ANDROID_UA, mid: params.mid, dfid: params.dfid, clienttime: now,
+          'x-router': 'trackercdngz.kugou.com', Cookie: cookieHeader(c),
         },
-        headers: { 'x-router': 'trackercdngz.kugou.com' },
       })).json;
     } catch (e) {
-      logAudio('auth ticket request failed: ' + str(e && e.message));
-      return null;
+      logAudio('user auth request failed: ' + str(e && e.message));
+      return '';
     }
     const data = isObj(json.data) ? json.data : {};
-    const auth = str(data.auth);
-    if (!auth) {
+    const value = str(data.auth);
+    if (value) return rememberUserAuth(uid, tok, value);
+    logAudio('user auth unavailable: status=' + int(json.status)
+      + ' errcode=' + int(firstDef(json.errcode, json.error_code)) + ' valid=' + str(data.valid));
+    return '';
+  }
+
+  async function conceptAuthTicket(hash, albumAudioId) {
+    const h = String(hash).toLowerCase();
+    const key = h + ':' + (albumAudioId || '0') + ':' + currentUserId();
+    const cached = conceptAuthTicketCache.get(key);
+    if (cached && cached.expires > Date.now()) return cached.value;
+    const hadCachedUserAuth = !!cachedUserAuth();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const userAuth = attempt === 0 && hadCachedUserAuth
+        ? cachedUserAuth()
+        : await ensureUserAuth(auth, attempt > 0);
+      if (!userAuth) return null;
+      let json;
+      try {
+        json = (await gatewayRequest('/v1/authorization', {
+          method: 'GET',
+          params: {
+            authorization: userAuth,
+            module_id: '51',
+            album_audio_id: isIntegerStr(albumAudioId) ? String(parseInt(albumAudioId, 10)) : '0',
+            hash: h,
+            clientver: AUTH_CLIENTVER,
+          },
+          headers: {
+            'x-router': 'trackercdngz.kugou.com',
+            'User-Agent': AUTH_ANDROID_UA,
+          },
+        })).json;
+      } catch (e) {
+        logAudio('auth ticket request failed: ' + str(e && e.message));
+        return null;
+      }
+      const data = isObj(json.data) ? json.data : {};
+      const ticket = str(data.auth);
+      if (ticket) {
+        const value = { auth: ticket, openTime: str(firstDef(data.open_time, data.opentime)) || '0' };
+        conceptAuthTicketCache.set(key, { value: value, expires: Date.now() + 10 * 60 * 1000 });
+        if (conceptAuthTicketCache.size > 80) {
+          const oldest = conceptAuthTicketCache.keys().next().value;
+          if (oldest !== undefined) conceptAuthTicketCache.delete(oldest);
+        }
+        return value;
+      }
       const code = int(firstDef(json.errcode, json.error_code));
+      // A cached account ticket may have expired: refresh it from user_verify
+      // once before giving up so a stale cache heals itself.
+      if (attempt === 0 && hadCachedUserAuth) {
+        clearUserAuth();
+        continue;
+      }
       logAudio('auth ticket unavailable: errcode=' + code + ' status=' + int(json.status));
       return null;
     }
-    const value = { auth: auth, openTime: str(firstDef(data.open_time, data.opentime)) || '0' };
-    conceptAuthTicketCache.set(key, { value: value, expires: Date.now() + 10 * 60 * 1000 });
-    if (conceptAuthTicketCache.size > 80) {
-      const oldest = conceptAuthTicketCache.keys().next().value;
-      if (oldest !== undefined) conceptAuthTicketCache.delete(oldest);
-    }
-    return value;
+    return null;
   }
 
   // Concept's newer playback flow: exchange an auth ticket for /tracker/v5/url.
@@ -2432,7 +2513,8 @@ module.exports.activate = function (coda) {
       cdnBackup: '1',
       key: coda.crypto.md5(h + CONCEPT_PLAY_SALT + APPID + mid + uid, 'hex'),
     };
-    params.signature = androidSignature(params, '');
+    // The Concept auth URL endpoint authenticates with `key` and the auth
+    // ticket, not the generic Android signature (KuGouMusicApi sets notSign).
     let resp;
     try {
       resp = await rawRequest('/tracker/v5/url', {
@@ -4173,14 +4255,21 @@ module.exports.activate = function (coda) {
         },
         async smsLogin(request) { return phoneSignIn(str(request.phone), str(request.code)); },
         async restoreSession(credentials) {
+          const previousUid = currentUserId(), previousToken = currentToken();
           auth = isObj(credentials) ? Object.assign({}, credentials) : {};
           if (auth.dfid && auth.dfid !== '-') device.dfid = auth.dfid;
+          if (currentUserId() !== previousUid || currentToken() !== previousToken) {
+            clearUserAuth();
+            conceptAuthTicketCache.clear();
+          }
           cachedUserPlaylists = [];
           cachedLikedListId = null;
           csccCipher = null;
         },
         async logout() {
           auth = {};
+          clearUserAuth();
+          conceptAuthTicketCache.clear();
           cachedUserPlaylists = [];
           cachedLikedListId = null;
           csccCipher = null;
@@ -4206,8 +4295,16 @@ module.exports.activate = function (coda) {
           params.signature = androidSignature(params, '');
           const resp = await rawRequest('/v1/user_verify', {
             baseURL: GATEWAY, method: 'GET', params: params,
-            headers: { 'User-Agent': ANDROID_UA, mid: mid, dfid: dfid, 'x-router': 'trackercdngz.kugou.com' },
+            headers: {
+              'User-Agent': ANDROID_UA, mid: mid, dfid: dfid,
+              clienttime: params.clienttime, 'x-router': 'trackercdngz.kugou.com',
+              Cookie: cookieHeader(credentials),
+            },
           });
+          if (int(resp.json.status) === 1 && isObj(resp.json.data)) {
+            const userAuth = str(resp.json.data.auth);
+            if (userAuth) rememberUserAuth(uid, tok, userAuth);
+          }
           if (int(resp.json.status) !== 1 || !isObj(resp.json.data) || resp.json.data.valid === undefined) return 'unknown';
           const flag = int(resp.json.data.valid);
           return flag === 1 ? 'valid' : (flag === 0 ? 'invalid' : 'unknown');

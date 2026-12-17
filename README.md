@@ -18,12 +18,13 @@ https://cdn.jsdelivr.net/gh/tjcfyf/Coda-KugouConcept@main/index.json
 
 ## 当前内容
 
-- **酷狗概念版**（`kugou-lite`，版本 1.0.6）
+- **酷狗概念版**（`kugou-lite`，版本 1.0.7）
   - 使用酷狗概念版 App 身份（`appid=3116`、`clientver=11440`、概念版 RSA/AES 与接口签名）发请求
   - 扫码登录：二维码落在 `https://h5.kugou.com/apps/loginQRCode/html/index.html?appid=3116&qrcode=...`，用**酷狗概念版 App** 扫码确认
   - 手机短信登录：概念版 `/v7/send_mobile_code` 与 `/v7/login_by_verifycode` 流程
   - 独立登录态：secret 槽位 `session` / `device` 归属本插件，不与 `kugou` 插件共享；无 `legacy` 承接
   - 功能：搜索、歌曲/歌手/专辑/歌单、标准至母带播放（取决于概念版会员权限）、歌词、评论、首页推荐、每日推荐、私人漫游、排行榜、歌单广场、新碟与热门歌手、个人歌单库、收藏/喜欢、云盘、播放历史与听歌排行、播放上报
+  - **播放授权票据修复（1.0.7）**：播放前从 `/v1/user_verify` 获取并缓存账号 `auth` 票据（作为 `/v1/authorization` 的 `authorization` 参数与 Cookie 携带），旧票据失败自动刷新一次，切换账号时清空缓存；`/tracker/v5/url` 只携带 `key` 与授权票据，不再发送无效 `signature`，消除 `auth ticket unavailable: errcode=35002` 警告。
   - **播放取链修复（1.0.2）**：登录后优先通过概念版 `/v1/authorization` 获取授权并走 `/tracker/v5/url` 取链；旧 `/v5/url` 补齐登录 Cookie 与请求头；每个返回地址先读取前 4KB 检查真实音频容器，过滤返回错误页/加密试听等不可播放地址并自动回退到其他音质或旧接口。
   - **会员状态兼容 tvip/wvip（1.0.6）**：概念版每日听歌领取的会员权益可能记录在 `tvip` 或 `wvip` 条目中，1.0.6 将这些有效条目也识别为概念版 VIP，并同时验证登录态与公开 userid 的 v2 响应；非会员时输出字段摘要便于排查。
   - **会员状态与到期时间修复（1.0.5）**：优先调用概念版 v2 直连批量会员接口 `/v2/batch_union_vipinfo`，按 userid 公开查询 `data.busi_vip` 业务会员并读取 `paid_vip_expire_time` / `vip_end_time`，不再依赖登录态；保留 `/kugouvip/v1/batch_union_vipinfo` 与旧 `/v1/get_union_vip` 作为兜底，修复设置页酷狗概念版仍显示“非会员”且看不到到期时间的问题。
