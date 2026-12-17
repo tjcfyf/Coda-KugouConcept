@@ -807,11 +807,19 @@ module.exports.activate = function (coda) {
   // Model mapping (exact mirror of KugouMusicAPI & KugouPlatform+Songs)
 
   function extractQualityHashes(raw, trans) {
+    // `/complexsearch/v3/search/mixed` nests higher-quality hashes as
+    // `HQ: { Hash }`, `SQ: { Hash }`, `Res: { Hash }` instead of the flat
+    // `HQFileHash` / `SQFileHash` / `ResFileHash` fields returned by
+    // `/v2/search/song`. Read both shapes so search results keep every tier.
+    const nestedHash = (v) => {
+      if (!isObj(v)) return undefined;
+      return str(firstDef(v.Hash, v.hash, v.FileHash, v.file_hash)) || undefined;
+    };
     const pairs = [
       ['standard', str(firstDef(raw['128hash'], raw.hash, raw.Hash, raw.file_hash, raw.FileHash, trans.ogg_128_hash))],
-      ['exhigh', str(firstDef(raw['320hash'], raw.HQFileHash, raw.HQHash, trans.ogg_320_hash))],
-      ['lossless', str(firstDef(raw.sqhash, raw.SQFileHash, raw.flac_hash, raw.SQHash, trans.sqhash))],
-      ['hires', str(firstDef(raw.hrhash, raw.high_hash, raw.ResFileHash, raw.HiResHash, trans.high_hash))],
+      ['exhigh', str(firstDef(raw['320hash'], raw.HQFileHash, raw.HQHash, nestedHash(raw.HQ), trans.ogg_320_hash))],
+      ['lossless', str(firstDef(raw.sqhash, raw.SQFileHash, raw.flac_hash, raw.SQHash, nestedHash(raw.SQ), nestedHash(raw.Flac), trans.sqhash))],
+      ['hires', str(firstDef(raw.hrhash, raw.high_hash, raw.ResFileHash, raw.HiResHash, nestedHash(raw.Res), nestedHash(raw.HiRes), nestedHash(raw.High), trans.high_hash))],
     ];
     const out = {};
     for (const [k, v] of pairs) if (v) out[k] = v;
@@ -2501,7 +2509,10 @@ module.exports.activate = function (coda) {
       version: '11430',
       open_time: ticket.openTime,
       ptype: '0',
-      need_ogg: '0',
+      // Only request OGG where it is needed; iOS AVPlayer cannot decode
+      // Concept's OGG 320k streams. Lossless/Hi-Res/atmos/clear stay on the
+      // reference client's OGG-enabled path.
+      need_ogg: (requestedQuality === 'exhigh' || requestedQuality === 'higher' || requestedQuality === 'standard' || !requestedQuality) ? '0' : '1',
       page_id: '967177915',
       auth: ticket.auth,
       mtype: '0',
@@ -2943,6 +2954,19 @@ module.exports.activate = function (coda) {
     return getJSON(url, BROWSER_UA);
   }
 
+  function parseCommentTimestamp(raw) {
+    const rawTime = firstDef(raw.addtime, raw.add_time, raw.time, raw.timestamp, raw.created_at);
+    const text = str(rawTime);
+    const match = /^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{1,2}):(\d{1,2})/.exec(text);
+    if (match) {
+      // KuGou returns Beijing time strings such as "2025-12-26 19:46:04".
+      return Date.UTC(+match[1], +match[2] - 1, +match[3], +match[4] - 8, +match[5], +match[6]);
+    }
+    const ts = num(rawTime);
+    if (!(ts > 0)) return 0;
+    return ts > 10000000000 ? Math.round(ts) : Math.round(ts * 1000);
+  }
+
   function parseComments(json) {
     const rows = deepArrays(json, ['commentlist', 'comments', 'list', 'comment', 'hot_comment', 'hot_comments']);
     const seen = new Set(), comments = [];
@@ -2954,21 +2978,40 @@ module.exports.activate = function (coda) {
       if (seen.has(key)) continue;
       seen.add(key);
       const nick = clean(str(firstDef(raw.nick, raw.nickname, raw.username, raw.user_name, raw.author))) || '酷狗用户';
-      const avatar = str(firstDef(raw.avatarurl, raw.avatar_url, raw.avatar, raw.user_pic, raw.headurl));
-      const ts = num(firstDef(raw.addtime, raw.add_time, raw.time, raw.timestamp, raw.created_at));
-      const ms = ts > 10000000000 ? ts : ts * 1000;
+      let avatar = str(firstDef(raw.avatarurl, raw.avatar_url, raw.avatar, raw.user_pic, raw.headurl));
+      if (avatar) {
+        avatar = avatar.replace(/\{size\}/g, '120');
+        if (/^\/\//.test(avatar)) avatar = 'https:' + avatar;
+      }
+      const ms = parseCommentTimestamp(raw);
+      const likeInfo = isObj(raw.like) ? raw.like : {};
       const user = { nickname: nick };
       if (avatar) user.avatarUrl = avatar;
-      comments.push({
+      const comment = {
         id: key,
         content: content,
         time: ms > 0 ? ms : Date.now(),
-        likedCount: int(firstDef(raw.praisenum, raw.like_count, raw.liked_count, raw.likes)),
+        likedCount: int(firstDef(likeInfo.count, likeInfo.likenum, raw.praisenum, raw.like_count, raw.liked_count, raw.likes)),
         user: user,
-      });
+      };
+      const replyCount = int(firstDef(raw.reply_num, raw.reply_count, raw.replynum, raw.comments_num, raw.comment_count));
+      if (replyCount > 0) comment.replyCount = replyCount;
+      comments.push(comment);
     }
-    const total = deepInt(json, ['total', 'commenttotal', 'comment_total', 'count']);
+    const total = deepInt(json, ['total', 'commenttotal', 'comment_total', 'count', 'comments_num']);
     return { comments: comments, total: total };
+  }
+
+  const commentSpecialCache = new Map();
+
+  function commentSpecialID(json) {
+    if (!isObj(json)) return '';
+    let v = str(firstDef(json.childrenid, json.special_child_id, json.special_childid));
+    if (!v && isObj(json.data)) {
+      v = str(firstDef(json.data.childrenid, json.data.special_child_id, json.data.special_childid));
+    }
+    if (!v) v = deepString(json, ['childrenid', 'special_child_id', 'special_childid']);
+    return isIntegerStr(v) ? v : '';
   }
 
   async function getComments(song, sort, offset, limit) {
@@ -2999,9 +3042,13 @@ module.exports.activate = function (coda) {
       }
     }
     let parsed = parseComments(json);
+    const special = commentSpecialID(json);
+    if (special) commentSpecialCache.set(String(commentID), special);
     if (!parsed.comments.length) {
       try {
         const leg = await legacyCommentJSON(commentID, page, limit);
+        const legSpecial = commentSpecialID(leg);
+        if (legSpecial) commentSpecialCache.set(String(commentID), legSpecial);
         parsed = parseComments(leg);
       } catch (_) {}
     }
@@ -3010,6 +3057,51 @@ module.exports.activate = function (coda) {
       hotComments: parsed.comments,
       total: parsed.total,
       hasMore: parsed.comments.length > 0 && offset + parsed.comments.length < parsed.total,
+    };
+  }
+
+  async function getCommentReplies(song, commentID, offset, limit) {
+    const f = songFields(song);
+    let mixID = str(f.albumAudioId);
+    if (!mixID || !isIntegerStr(mixID)) {
+      mixID = (await commentAudioID(f.hash).catch(() => '')) || mixID;
+    }
+    if (!mixID) throw fail('not-found', '酷狗回复缺少歌曲 ID');
+    const tid = str(commentID);
+    if (!tid) throw fail('invalid-argument', '缺少要展开的评论 ID');
+    if (!commentSpecialCache.get(String(mixID))) {
+      try { await getComments(song, 'hot', 0, 1); } catch (_) {}
+    }
+    const special = commentSpecialCache.get(String(mixID)) || '';
+    if (!special) throw fail('not-found', '酷狗未返回该歌曲的回复列表标识，请刷新评论后重试');
+    const pageSize = Math.min(Math.max(limit || 30, 1), 30);
+    const page = Math.floor(Math.max(offset || 0, 0) / pageSize) + 1;
+    const params = {
+      childrenid: special, need_show_image: '1', p: String(page), pagesize: String(pageSize),
+      show_classify: '1', show_hotword_list: '1', tid: tid, mixsongid: mixID,
+      ver: '6', code: 'fc4be23b4e972707f36b8a828a93ba8a',
+    };
+    const headers = { 'x-router': 'mcomment.service.kugou.com' };
+    let json;
+    try {
+      json = (await gatewayRequest('/mcomment/v1/hot_replylist', { method: 'POST', params: params, headers: headers })).json;
+    } catch (_) {
+      json = (await gatewayRequest('/mcomment/v1/hot_replylist', { method: 'GET', params: params, headers: headers })).json;
+    }
+    const parsed = parseComments(json);
+    const status = int(json && json.status);
+    const errCode = int(firstDef(json && json.errcode, json && json.error_code));
+    if (!parsed.comments.length && ((status && status !== 1) || (errCode && errCode !== 0))) {
+      throw fail('server', '酷狗回复加载失败（' + (errCode || status) + '）');
+    }
+    const total = parsed.total || 0;
+    const hasMore = parsed.comments.length > 0
+      && (total > 0 ? offset + parsed.comments.length < total : parsed.comments.length >= pageSize);
+    return {
+      comments: parsed.comments,
+      hotComments: parsed.comments,
+      total: total || parsed.comments.length,
+      hasMore: hasMore,
     };
   }
 
@@ -4423,38 +4515,29 @@ module.exports.activate = function (coda) {
         async qualityOptions(song) {
           const f = songFields(song);
           if (f.cloud) return [];
+          // Only fetch metadata when higher-tier hashes are missing. Probing
+          // every candidate URL here used to take 15+ seconds on device and
+          // could exceed the plugin call timeout, leaving only "标准音质".
           let target = song;
-          try {
-            const comp = await completePlaybackMetadata(song);
-            if (comp) target = comp;
-          } catch (_) {}
+          if (metadataQualities(f).length <= 1) {
+            try {
+              const comp = await completePlaybackMetadata(song);
+              if (comp) target = comp;
+            } catch (_) {}
+          }
           const tf = songFields(target);
           const options = [];
           for (const cand of metadataQualities(tf)) {
-            const resolved = await resolvePlayback(target, cand);
-            const perm = resolved.refusal && resolved.refusal.permission ? resolved.refusal : null;
-            if (!resolved.result || !resolved.result.quality) {
-              if (perm) options.push({ quality: cand, title: TIER_NAMES[cand], restriction: perm.message });
-              continue;
-            }
-            const served = resolved.result.quality;
-            const servedTitle = resolved.result.title || TIER_NAMES[served];
-            if (tierRank(served) < tierRank(cand)) {
-              options.push(perm
-                ? { quality: cand, title: TIER_NAMES[cand], restriction: '当前账号无此音质的播放权限，实际可播放' + servedTitle }
-                : { quality: cand, title: TIER_NAMES[cand], actual: served });
-            } else if (!options.some((o) => o.quality === served)) {
-              options.push({ quality: served, title: servedTitle });
-            }
+            options.push({ quality: cand, title: TIER_NAMES[cand] || cand });
           }
-          const hashes = qualityHashCandidates(tf.hash, tf.qualityHashes, 'hires');
-          if (hashes.length) {
+          if (tf.qualityHashes && tf.qualityHashes.hires) {
             for (const ext of ['sky', 'jymaster']) {
-              const state = { refusal: null };
-              const r = await resolveSongURL(hashes, tf.albumAudioId, tf.albumId, ext, state);
-              if (r && r.quality === ext) options.push({ quality: ext, title: r.title || TIER_NAMES[ext] });
+              if (!options.some((o) => o.quality === ext)) {
+                options.push({ quality: ext, title: TIER_NAMES[ext] || ext });
+              }
             }
           }
+          if (!options.length) options.push({ quality: 'standard', title: TIER_NAMES.standard });
           return options;
         },
       },
@@ -4675,6 +4758,9 @@ module.exports.activate = function (coda) {
       'coda.comments@1': {
         async getComments(song, sort, offset, limit) {
           return getComments(song, sort, offset || 0, limit || 30);
+        },
+        async getReplies(song, commentID, offset, limit) {
+          return getCommentReplies(song, commentID, offset || 0, limit || 30);
         },
       },
 
