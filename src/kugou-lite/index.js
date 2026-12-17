@@ -3997,6 +3997,36 @@ module.exports.activate = function (coda) {
     return parseMembership(resp.json);
   }
 
+  /// v2 直连接口按 userid 返回概念版会员结构（data.busi_vip 为 userid→条目数组），
+  /// 并且不依赖登录态也能查询；作为 v1 网关接口失败或旧接口只返回主站 vip_type=0
+  /// 时的可靠兜底。真实响应形如：
+  /// data: { main_vip: {}, busi_vip: { "<uid>": [{ is_vip, is_paid_vip,
+  ///   product_type: "svip", paid_vip_expire_time: "2027-11-22 23:59:59" }] } }
+  async function directConceptMembership(credentials) {
+    const uid = currentUserId(credentials);
+    if (!uid) return null;
+    const mid = currentMid(credentials), dfid = currentDfid(credentials);
+    // 只按 useridlist 查询，不带 kugouid/clienttoken/Cookie：该接口支持公开查询且
+    // 实测带不匹配的 kugouid 会直接返回 20017，不带登录参数更稳定。
+    const data = { get_type: '2', busi_type: 'concept', useridlist: [int(uid)], clientappid: APPID };
+    const bodyText = JSON.stringify(data);
+    const clienttime = String(Math.floor(Date.now() / 1000));
+    const params = {
+      dfid: dfid, mid: mid, uuid: '-', appid: APPID, clientver: CLIENTVER,
+      clienttime: clienttime,
+    };
+    params.signature = androidSignature(params, bodyText);
+    const resp = await rawRequest('/v2/batch_union_vipinfo', {
+      baseURL: 'https://kugouvip.kugou.com', method: 'POST', params: params, body: bodyText,
+      headers: {
+        'User-Agent': 'Android16-1070-' + CLIENTVER + '-130-0-mobileCallProtocol-wifi',
+        'Content-Type': 'application/json; charset=utf-8',
+        dfid: dfid, mid: mid,
+      },
+    });
+    return parseMembership(resp.json);
+  }
+
   async function legacyUnionMembership(credentials) {
     const uid = currentUserId(credentials), tok = currentToken(credentials);
     const mid = currentMid(credentials), dfid = currentDfid(credentials);
@@ -4122,21 +4152,32 @@ module.exports.activate = function (coda) {
         },
         async getMembership(credentials) {
           const results = [];
+          let direct = null;
           try {
-            results.push(await batchConceptMembership(credentials));
+            direct = await directConceptMembership(credentials);
+            results.push(direct);
           } catch (err) {
-            logVip('warn', '批量会员查询失败：' + ((err && err.message) || '网络错误'));
+            logVip('warn', '直连会员查询失败：' + ((err && err.message) || '网络错误'));
           }
-          try {
-            results.push(await legacyUnionMembership(credentials));
-          } catch (err) {
-            logVip('warn', '联合会员查询失败：' + ((err && err.message) || '网络错误'));
+          // 付费会员命中 v2 直连接口时已经拿到准确类型和到期时间，省掉另外两次请求；
+          // v2 返回非会员或未知时再同时核对网关 v1 与旧联合会员接口。
+          if (!(direct && direct.isMember === true)) {
+            try {
+              results.push(await batchConceptMembership(credentials));
+            } catch (err) {
+              logVip('warn', '批量会员查询失败：' + ((err && err.message) || '网络错误'));
+            }
+            try {
+              results.push(await legacyUnionMembership(credentials));
+            } catch (err) {
+              logVip('warn', '联合会员查询失败：' + ((err && err.message) || '网络错误'));
+            }
           }
           const membership = pickMembershipResult(results);
           if (membership && membership.isMember) rememberVipType(1, 60 * 60 * 1000);
           const expiry = membership && membership.expiresAt
             ? new Date(membership.expiresAt + VIP_SHANGHAI_OFFSET_MS).toISOString().slice(0, 10) : '无';
-          logVip('info', '会员查询：' + str(membership && membership.name)
+          logVip(membership && membership.isMember ? 'info' : 'warn', '会员查询：' + str(membership && membership.name)
             + ' expiresAt=' + expiry + ' results=' + results.map((item) => item ? str(item.name) + ':' + (item.expiresAt ? '1' : '0') : 'null').join(','));
           return membership;
         },
