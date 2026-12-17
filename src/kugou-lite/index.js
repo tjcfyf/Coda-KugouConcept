@@ -2307,9 +2307,13 @@ module.exports.activate = function (coda) {
 
   const audioProbeCache = new Map();
   const audioBadLogged = new Set();
-  function logAudio(message) {
+  function logAudio(message, level) {
     try {
-      const fn = coda.log.warn || coda.log.info;
+      // Normal request/resolved diagnostics are info; only real failures go to
+      // warn, otherwise every successful playback shows up as a plugin warning.
+      const fn = level === 'info'
+        ? (coda.log.info || coda.log.warn)
+        : (coda.log.warn || coda.log.info);
       if (fn) fn.call(coda.log, 'kugou-lite audio: ' + message);
     } catch (_) {}
   }
@@ -4379,7 +4383,7 @@ module.exports.activate = function (coda) {
           const sf = songFields(song);
           logAudio('request "' + str(sf.title).slice(0, 24) + '" hash=' + str(sf.hash).slice(0, 8)
             + ' quality=' + str(quality) + ' signed=' + (isSignedIn() ? 1 : 0)
-            + ' vip=' + currentVipType());
+            + ' vip=' + currentVipType(), 'info');
           // Claim today's Concept VIP before resolving the URL so a first VIP
           // song can start without waiting for a playback-start event.
           let claimResult = '';
@@ -4400,7 +4404,7 @@ module.exports.activate = function (coda) {
             const resolved = await resolvePlayback(song, quality);
             if (resolved.result && resolved.result.url) {
               logAudio('resolved "' + str(sf.title).slice(0, 24) + '" quality=' + str(resolved.result.quality)
-                + ' ' + audioURLSummary(resolved.result.url) + ' vip=' + currentVipType());
+                + ' ' + audioURLSummary(resolved.result.url) + ' vip=' + currentVipType(), 'info');
               return resolved.result;
             }
             const refusal = resolved.refusal || {};
