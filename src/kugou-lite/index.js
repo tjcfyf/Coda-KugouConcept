@@ -3871,7 +3871,10 @@ module.exports.activate = function (coda) {
 
   function membershipEntryActive(entry, now) {
     const product = str(firstDef(entry.product_type, entry.productType)).toLowerCase();
-    if (product && product !== 'svip' && product !== 'concept' && product !== 'vip') return false;
+    // 概念版业务会员除 svip（主会员）外，每日听歌领取的权益也可能落到
+    // tvip（副会员）或 wvip（随心畅听包）；旧逻辑把这些条目直接当成非会员。
+    const allowedProducts = ['', 'svip', 'concept', 'vip', 'tvip', 'wvip', 'dvip', 'qvip'];
+    if (allowedProducts.indexOf(product) < 0) return false;
     const flagRaw = firstDef(entry.is_vip, entry.isvip, entry.isVip, entry.vip_flag);
     const typeRaw = firstDef(entry.vip_type, entry.vipType, entry.viptype);
     let active = false;
@@ -3994,7 +3997,9 @@ module.exports.activate = function (coda) {
         dfid: dfid, mid: mid,
       },
     });
-    return parseMembership(resp.json);
+    const membership = parseMembership(resp.json);
+    membership.debug = 'v1:' + membershipEntrySummary(resp.json);
+    return membership;
   }
 
   /// v2 直连接口按 userid 返回概念版会员结构（data.busi_vip 为 userid→条目数组），
@@ -4002,29 +4007,84 @@ module.exports.activate = function (coda) {
   /// 时的可靠兜底。真实响应形如：
   /// data: { main_vip: {}, busi_vip: { "<uid>": [{ is_vip, is_paid_vip,
   ///   product_type: "svip", paid_vip_expire_time: "2027-11-22 23:59:59" }] } }
-  async function directConceptMembership(credentials) {
-    const uid = currentUserId(credentials);
+  function membershipEntrySummary(json) {
+    const parts = [];
+    const busi = [], main = [];
+    try {
+      namedMembershipValues(json, ['busi_vip', 'busi_vip_list', 'busi_vipinfo', 'busi_vip_info'], busi, 0);
+      namedMembershipValues(json, ['main_vip', 'main_vip_list', 'main_vipinfo', 'main_vip_info', 'vipinfo'], main, 0);
+    } catch (_) {}
+    const fmt = (entry) => {
+      const product = str(firstDef(entry.product_type, entry.productType)) || '-';
+      const vip = str(firstDef(entry.is_vip, entry.isvip, entry.isVip, entry.vip_flag));
+      const paid = str(firstDef(entry.is_paid_vip, entry.paid_vip));
+      const exp = str(entry.paid_vip_expire_time) || str(entry.vip_end_time) || str(entry.expire_time) || str(entry.m_end_time);
+      return product + ':' + vip + '/' + paid + '/' + exp;
+    };
+    if (busi.length) parts.push('busi=' + busi.slice(0, 4).map(fmt).join(','));
+    if (main.length) parts.push('main=' + main.slice(0, 4).map(fmt).join(','));
+    if (!parts.length) {
+      const data = isObj(json) && isObj(json.data) ? json.data : {};
+      parts.push('keys=' + Object.keys(data).slice(0, 8).join('|'));
+    }
+    return parts.join(';');
+  }
+
+  async function conceptMembershipRequest(credentials, authenticated) {
+    const uid = currentUserId(credentials), tok = currentToken(credentials);
     if (!uid) return null;
     const mid = currentMid(credentials), dfid = currentDfid(credentials);
-    // 只按 useridlist 查询，不带 kugouid/clienttoken/Cookie：该接口支持公开查询且
-    // 实测带不匹配的 kugouid 会直接返回 20017，不带登录参数更稳定。
     const data = { get_type: '2', busi_type: 'concept', useridlist: [int(uid)], clientappid: APPID };
-    const bodyText = JSON.stringify(data);
     const clienttime = String(Math.floor(Date.now() / 1000));
     const params = {
       dfid: dfid, mid: mid, uuid: '-', appid: APPID, clientver: CLIENTVER,
       clienttime: clienttime,
     };
+    const headers = {
+      'User-Agent': 'Android16-1070-' + CLIENTVER + '-130-0-mobileCallProtocol-wifi',
+      'Content-Type': 'application/json; charset=utf-8',
+      dfid: dfid, mid: mid,
+      'kg-rc': '1', 'kg-thash': '5d816a0', 'kg-rec': '1', 'kg-rf': 'B9EDA08A64250DEFFBCADDEE00F8F25F',
+    };
+    if (authenticated && tok) {
+      params.token = tok;
+      params.userid = uid;
+      data.kugouid = String(uid);
+      data.clienttoken = tok;
+      headers.Cookie = 'userid=' + uid + '; token=' + tok + '; KUGOU_API_MID=' + mid + '; dfid=' + dfid;
+    }
+    const bodyText = JSON.stringify(data);
     params.signature = androidSignature(params, bodyText);
     const resp = await rawRequest('/v2/batch_union_vipinfo', {
-      baseURL: 'https://kugouvip.kugou.com', method: 'POST', params: params, body: bodyText,
-      headers: {
-        'User-Agent': 'Android16-1070-' + CLIENTVER + '-130-0-mobileCallProtocol-wifi',
-        'Content-Type': 'application/json; charset=utf-8',
-        dfid: dfid, mid: mid,
-      },
+      baseURL: 'https://kugouvip.kugou.com', method: 'POST', params: params, body: bodyText, headers: headers,
     });
-    return parseMembership(resp.json);
+    const membership = parseMembership(resp.json);
+    membership.debug = membershipEntrySummary(resp.json);
+    return membership;
+  }
+
+  async function directConceptMembership(credentials) {
+    const tok = currentToken(credentials);
+    const results = [];
+    if (tok) {
+      try {
+        const authed = await conceptMembershipRequest(credentials, true);
+        if (authed) {
+          results.push(authed);
+          if (authed.isMember === true) return authed;
+        }
+      } catch (_) {}
+    }
+    // 同时用不带登录态的公开 userid 查询兜底；不匹配的 kugouid 会触发 20017，
+    // 所以公开请求只带 useridlist，不带 kugouid/clienttoken/Cookie。
+    const pub = await conceptMembershipRequest(credentials, false);
+    if (pub) results.push(pub);
+    const picked = pickMembershipResult(results);
+    if (picked) {
+      const debug = results.map((item) => item && item.debug ? item.debug : '').filter(Boolean).join(' | ');
+      if (debug) picked.debug = debug;
+    }
+    return picked;
   }
 
   async function legacyUnionMembership(credentials) {
@@ -4040,7 +4100,9 @@ module.exports.activate = function (coda) {
       baseURL: 'https://kugouvip.kugou.com', method: 'GET', params: params,
       headers: { 'User-Agent': ANDROID_UA, mid: mid, dfid: dfid },
     });
-    return parseMembership(resp.json);
+    const membership = parseMembership(resp.json);
+    membership.debug = 'legacy:' + membershipEntrySummary(resp.json);
+    return membership;
   }
 
   function pickMembershipResult(results) {
@@ -4177,8 +4239,10 @@ module.exports.activate = function (coda) {
           if (membership && membership.isMember) rememberVipType(1, 60 * 60 * 1000);
           const expiry = membership && membership.expiresAt
             ? new Date(membership.expiresAt + VIP_SHANGHAI_OFFSET_MS).toISOString().slice(0, 10) : '无';
+          const debug = results.map((item) => item && item.debug ? '[' + item.debug + ']' : '').filter(Boolean).join(' ');
           logVip(membership && membership.isMember ? 'info' : 'warn', '会员查询：' + str(membership && membership.name)
-            + ' expiresAt=' + expiry + ' results=' + results.map((item) => item ? str(item.name) + ':' + (item.expiresAt ? '1' : '0') : 'null').join(','));
+            + ' expiresAt=' + expiry + ' results=' + results.map((item) => item ? str(item.name) + ':' + (item.expiresAt ? '1' : '0') : 'null').join(',')
+            + (membership && membership.isMember ? '' : (debug ? ' debug=' + debug : '')));
           return membership;
         },
       },
